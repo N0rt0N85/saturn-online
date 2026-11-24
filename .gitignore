@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+*.o
+saturn/example/game.*
+saturn/example/cd/0.bin

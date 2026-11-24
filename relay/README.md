@@ -67,38 +67,17 @@ the relay's address and the same secret.
 
 ## Integrating your game
 
-Your console code, once the line is up:
+Use [saturn/](../saturn/): its `netplay.c` speaks protocol 2 and runs the lockstep, and its README gives the rules a game
+must follow. To write a console side of your own, [PROTOCOL.md](../PROTOCOL.md) has every message.
 
-1. Send `B` (protocol 2: `[2][flags][delay][min seats][max seats][game id]`). Read `W`, then `L` frames for a waiting screen,
-   then the final `W` and `G`. Keep the last `W` before `G`: your player number and the number of players.
-2. In the game, send frames (254 payload bytes at most) and read the others', each prefixed by its sender's number. React to `Q`.
-   Close the connection to leave.
+Sonic Z-Treme sends these frames, `netplay.c` the same ones with your game id, delay and record, and `test_relay.py`
+plays them too:
 
-The relay holds no game state, so run a lockstep game on the consoles:
+    'B' [2][0][delay 2][min 2][max 2]"SONICZT1"          the hello: a human, input delay 2, exactly two players
+    'I' [step lo][step hi][fields][record]               the input of a step
+    'H' [step lo][step hi][4-byte sums]                  a state check
 
-- **Input delay.** At step `s`, send your input for step `s + D` (D a few steps, the same everywhere; put it in the hello's
-  `delay` so differently configured consoles never meet).
-- **Wait for everyone.** Do not simulate step `s` before you hold every console's input for step `s`. Number frames by step.
-- **Agree the step's duration.** Every console plays the step length of player 0 (in video fields), carried by its frames.
-  Do not take the maximum of the consoles' own measures: the game then runs fast.
-- **Exchange checksums.** Every few steps send a checksum of your game state; on a mismatch, tell the player (and stop, if
-  you prefer that to a diverged game).
-- **Determinism.** Share the random seed (player 0 sends it in its first frame), avoid anything machine-dependent, read input
-  only through your frames.
-
-### Example: Sonic Z-Treme (XL2)
-
-The first console-side client is Sonic Z-Treme, XL2's Saturn game. Its hello is
-
-    'B' [2][0][delay 2][min 2][max 2]"SONICZT1"
-
-(a human, input delay 2, exactly two players), then in the game
-
-    'I' [step lo][step hi][fields][6-byte record]       the input of a step
-    'H' [step lo][step hi][4-byte sum][4-byte sum]      a state check
-
-which the other console receives with the sender number first in the payload, for example `'I' [sender][step lo]...`.
-`test_relay.py` plays this layout.
+The other consoles receive them with the sender's number first in the payload, for example `'I' [sender][step lo]...`.
 
 ## Compatibility
 
