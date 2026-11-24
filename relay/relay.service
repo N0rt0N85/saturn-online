@@ -1,0 +1,26 @@
+# Example systemd unit.
+# Install: copy relay.py to /opt/saturn-relay/relay.py and this file to /etc/systemd/system/saturn-relay.service.
+# Put the secret in /etc/saturn-relay.env (chmod 600, owned by root), one line:   RELAY_SECRET=your-secret
+# Then: systemctl daemon-reload && systemctl enable --now saturn-relay
+[Unit]
+Description=Saturn NetLink online relay
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+# The secret comes from the environment file, never from the command line (ps shows command lines).
+EnvironmentFile=/etc/saturn-relay.env
+# --host 0.0.0.0 opens the relay to the network: forward the port on your router and open it in the firewall.
+ExecStart=/usr/bin/python3 /opt/saturn-relay/relay.py --host 0.0.0.0 --port 4822 --players 4 --start 15
+Restart=always
+RestartSec=2
+# Many consoles means many sockets.
+LimitNOFILE=4096
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

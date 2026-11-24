@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 the Aguzzino team.
+"""Tests for relay.py.  Run: python3 test_relay.py   (or: python3 -m unittest -v test_relay)
+
+Each test starts its own relay as a subprocess on 127.0.0.1 and a free port, talks to it with fake consoles, and stops it.
+Nothing is bound to 0.0.0.0 and nothing leaves the machine.
+"""
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RELAY = os.path.join(HERE, "relay.py")
+HOST = "127.0.0.1"
+
+
+def free_port():
+    s = socket.socket()
+    s.bind((HOST, 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class RelayProc:
+    """A relay subprocess; a thread collects its log lines."""
+
+    def __init__(self, *args, env=None):
+        self.port = free_port()
+        e = {k: v for k, v in os.environ.items() if k != "RELAY_SECRET"}
+        e.update(env or {})
+        self.p = subprocess.Popen([sys.executable, "-u", RELAY, "--host", HOST, "--port", str(self.port)] + list(args),
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=e)
+        self.lines = []
+        self.up = threading.Event()
+        self.t = threading.Thread(target=self._read, daemon=True)
+        self.t.start()
+        if not self.up.wait(10):
+            self.stop()
+            raise RuntimeError("relay did not start: %r" % self.lines)
+
+    def _read(self):
+        for raw in self.p.stdout:
+            self.lines.append(raw.decode("utf-8", "replace").rstrip())
+            if "listening" in self.lines[-1]:
+                self.up.set()
+
+    def log(self):
+        return "\n".join(self.lines)
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait(5)
+        self.t.join(2)
+        self.p.stdout.close()
+
+
+class Console:
+    """A fake console. `seen` lists every frame received, then ("CLOSED", b"") when the relay closed the connection."""
+
+    def __init__(self, port, hello=None, secret=None, raw=b""):
+        self.s = socket.create_connection((HOST, port), timeout=5)
+        self.buf, self.seen, self.accepted = b"", [], None
+        if raw:
+            self.s.sendall(raw)
+        if secret is not None:
+            self.s.sendall(b"AUTH" + bytes([len(secret)]) + secret)
+            try:
+                self.accepted = self.s.recv(1) == b"\x01"
+            except OSError:
+                self.accepted = False
+        if hello is not None:
+            self.send("B", hello)
+
+    def pump(self, duration=0.3):
+        end, closed = time.time() + duration, False
+        self.s.settimeout(0.05)
+        while time.time() < end and not closed:
+            try:
+                d = self.s.recv(4096)
+                closed = not d
+                self.buf += d
+            except socket.timeout:
+                pass
+            except OSError:
+                closed = True
+        while len(self.buf) >= 2 and len(self.buf) >= 2 + self.buf[1]:
+            self.seen.append((chr(self.buf[0]), self.buf[2:2 + self.buf[1]]))
+            self.buf = self.buf[2 + self.buf[1]:]
+        if closed:
+            self.seen.append(("CLOSED", b""))
+
+    def until(self, pred, timeout=4.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            self.pump(0.1)
+            if pred(self):
+                return True
+        return pred(self)
+
+    def last(self, t):
+        x = [c for k, c in self.seen if k == t]
+        return x[-1] if x else None
+
+    def has(self, t, payload=None):
+        return any(k == t and (payload is None or c == payload) for k, c in self.seen)
+
+    def closed(self):
+        return self.has("CLOSED")
+
+    def send(self, t, payload):
+        self.s.sendall(bytes([ord(t), len(payload)]) + payload)
+
+    def close(self):
+        self.s.close()
+
+
+def v1(bot=0, delay=2, nid=b"E1"):
+    return bytes([1, bot, delay]) + nid
+
+
+def v2(flags=0, delay=2, mn=2, mx=2, gid=b"G1"):
+    return bytes([2, flags, delay, mn, mx]) + gid
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.relays, self.consoles = [], []
+
+    def tearDown(self):
+        for c in self.consoles:
+            c.close()
+        for r in self.relays:
+            r.stop()
+
+    def relay(self, *args, **kw):
+        self.relays.append(RelayProc(*args, **kw))
+        return self.relays[-1]
+
+    def con(self, r, hello=None, **kw):
+        self.consoles.append(Console(r.port, hello, **kw))
+        return self.consoles[-1]
+
+    def cons(self, r, *hellos, gap=0.0):
+        out = []
+        for h in hellos:
+            out.append(self.con(r, h))
+            time.sleep(gap)
+        return out
+
+    def started(self, *cs, n=None, timeout=5.0):
+        """Every console got its 'G' (with n players, when given)."""
+        for c in cs:
+            self.assertTrue(c.until(lambda x: x.has("G"), timeout), c.seen)
+            if n is not None:
+                self.assertEqual(c.last("G"), bytes([n]))
+
+    def not_started(self, *cs, t=1.0):
+        """Listen to the consoles for t seconds in all: none gets a 'G'."""
+        for c in cs:
+            c.pump(t / len(cs))
+            self.assertFalse(c.has("G"), c.seen)
+
+
+class Protocol1(Base):
+    def test_start_forward_and_leave(self):
+        r = self.relay("--players", "3")
+        cs = self.cons(r, v1(), v1(), v1())
+        self.started(*cs, n=3)
+        self.assertEqual([c.last("W") for c in cs], [bytes([k, 3]) for k in range(3)])   # the start's W: number, players
+        cs[0].send("I", b"\x00\x05abc")
+        self.assertTrue(cs[1].until(lambda c: c.has("I")) and cs[2].until(lambda c: c.has("I")))
+        self.assertEqual(cs[1].last("I"), b"\x00\x00\x05abc")            # the sender number goes before the payload
+        self.assertFalse(cs[0].has("I"))                                  # never echoed
+        cs[1].close()
+        for c in (cs[0], cs[2]):
+            self.assertTrue(c.until(lambda x: x.has("Q")))
+            self.assertEqual(c.last("Q"), bytes([1]))
+        cs[0].send("I", b"x")                                             # the game goes on with the others
+        self.assertTrue(cs[2].until(lambda c: c.has("I", b"\x00x")))
+        cs[2].close()
+        self.assertTrue(cs[0].until(lambda c: c.has("Q", bytes([2]))))
+
+    def test_hall_frames_never_forwarded_and_late_comer_waits(self):
+        r = self.relay()
+        a = self.con(r, v1())
+        self.assertTrue(a.until(lambda c: c.has("W")))
+        a.send("I", b"hall")                                              # sent in the hall: ignored
+        time.sleep(0.3)
+        b = self.con(r, v1())
+        self.started(a, b)
+        late = self.con(r, v1())
+        self.assertTrue(late.until(lambda c: c.has("W")))
+        a.send("I", b"zz")
+        self.assertTrue(b.until(lambda c: c.has("I", b"\x00zz")))
+        self.assertFalse(b.has("I", b"\x00hall"))
+        self.not_started(late)
+        self.assertFalse(late.has("I"))                                   # nothing of the running game reaches the hall
+
+    def test_255_byte_payload_dropped_relay_keeps_serving(self):
+        r = self.relay()
+        a, b = self.cons(r, v1(), v1())
+        self.started(a, b)
+        a.send("I", b"x" * 255)                                           # 254 is the most the relay can forward
+        a.send("I", b"x" * 255)
+        a.send("I", b"y" * 254)
+        a.send("I", b"ok")
+        self.assertTrue(b.until(lambda c: c.has("I", b"\x00ok")))
+        self.assertTrue(b.has("I", b"\x00" + b"y" * 254))
+        self.assertFalse(any(k == "I" and c[1:2] == b"x" for k, c in b.seen))
+        self.assertEqual(sum("254 at most" in l for l in r.lines), 1)    # one log line per game
+        self.assertIsNone(r.p.poll())
+        c = self.con(r, v1())
+        self.assertTrue(c.until(lambda x: x.has("W")))
+
+    def test_provisional_number_when_taken(self):
+        r = self.relay("--start", "30")
+        b0, b1, h = self.cons(r, v1(bot=1), v1(bot=1), v1())             # bots fill the numbers without starting
+        self.assertTrue(all(c.until(lambda x: x.has("W")) for c in (b0, b1, h)))
+        self.assertEqual([b0.last("W"), b1.last("W"), h.last("W")], [bytes([0, 2]), bytes([1, 2]), bytes([1, 2])])
+
+
+class Protocol2(Base):
+    def test_min2_max2_third_waits(self):
+        r = self.relay()
+        a, b, c = self.cons(r, v2(), v2(), v2())
+        self.started(a, b, n=2)
+        self.assertEqual((a.last("W"), b.last("W")), (bytes([0, 2]), bytes([1, 2])))
+        self.assertTrue(c.until(lambda x: x.has("W")))
+        self.not_started(c)
+        d = self.con(r, v2())
+        self.started(c, d, n=2)                                           # the third waited in the hall for the next one
+
+    def test_min2_max4_start_after_countdown(self):
+        r = self.relay("--start", "2")
+        a, b = self.cons(r, v2(mn=2, mx=4), v2(mn=2, mx=4))
+        self.assertTrue(a.until(lambda c: c.has("W", bytes([0, 4]))))     # in the hall W carries max
+        self.not_started(a, b, t=1.0)
+        t0 = time.time()
+        self.started(a, b, n=2)
+        self.assertLess(time.time() - t0, 3.5)
+        self.assertEqual((a.last("W"), b.last("W")), (bytes([0, 2]), bytes([1, 2])))   # the start's W: players in this game
+
+    def test_full_hall_starts_at_once_one_human_never(self):
+        r = self.relay("--start", "30")
+        self.started(*self.cons(r, *[v2(mn=2, mx=4)] * 4), n=4)
+        lone = self.con(r, v2(mn=2, mx=3, gid=b"X"))
+        self.not_started(lone, t=1.5)
+        self.assertEqual(lone.last("L"), bytes([1, 0, 0, 0, 255]))        # below the minimum: no countdown
+
+    def test_min3_waits_for_three(self):
+        r = self.relay("--start", "1")
+        a, b = self.cons(r, v2(mn=3, mx=5), v2(mn=3, mx=5))
+        self.not_started(a, b, t=2.0)
+        c = self.con(r, v2(mn=3, mx=5))
+        self.started(a, b, c, n=3)
+
+    def test_clamps_flags_and_game_id(self):
+        r = self.relay("--per-ip", "0")
+        a = self.con(r, v2(mn=0, mx=40))
+        b = self.con(r, v2(mn=9, mx=1, gid=b"o"))
+        self.assertTrue(a.until(lambda c: c.has("W")) and b.until(lambda c: c.has("W")))
+        self.assertEqual((a.last("W"), b.last("W")), (bytes([0, 16]), bytes([0, 2])))   # max 2..16, min 2..max
+        gid = b"ABCDEFGHIJKLMNOP"
+        c, d = self.cons(r, v2(flags=0xFE, gid=gid + b"QRS"), v2(flags=0x80, gid=gid))   # bits 1..7 ignored, id cut at 16
+        self.started(c, d)
+
+    def test_sonic_z_treme_layout(self):
+        r = self.relay()
+        hello = bytes([2, 0, 2, 2, 2]) + b"SONICZT1"
+        a, b = self.cons(r, hello, hello)
+        self.started(a, b)
+        rec, sums = bytes([1, 2, 3, 4, 5, 6]), bytes([0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4])
+        a.send("I", bytes([10, 0, 3]) + rec)
+        a.send("H", bytes([10, 0]) + sums)
+        self.assertTrue(b.until(lambda c: c.has("H")))
+        self.assertEqual(b.last("I"), bytes([0, 10, 0, 3]) + rec)
+        self.assertEqual(b.last("H"), bytes([0, 10, 0]) + sums)
+
+
+class Hello(Base):
+    def test_groups_never_mix(self):
+        r = self.relay("--per-ip", "0", "--pending-per-ip", "0")
+        cs = self.cons(r, v1(), v2(gid=b"E1"), v1(nid=b"E2"), v1(delay=4), v2(gid=b"X"), v2(gid=b"Y"),
+                       v2(mn=2, mx=3, gid=b"X"), v2(gid=b"X", delay=5))
+        self.not_started(*cs, t=1.5)
+        for c in cs:
+            self.assertEqual(c.last("L"), bytes([1, 0, 0, 0, 255]))      # each alone in its hall
+
+    def test_bad_hellos_closed(self):
+        r = self.relay("--per-ip", "0")
+        for h in (bytes([3, 0, 2]) + b"E1", bytes([2, 0, 2]), bytes([1, 0]), b""):
+            c = self.con(r, h)
+            self.assertTrue(c.until(lambda x: x.closed()), h)
+            self.assertFalse(c.has("W"))
+        self.assertEqual(sum("bad hello" in l for l in r.lines), 4)
+        self.assertTrue(self.con(r, v1()).until(lambda x: x.has("W")))
+
+    def test_no_hello_within_2s_closes(self):
+        r = self.relay()
+        c = self.con(r)
+        d = self.con(r, raw=bytes([ord("I"), 1, 7]))                      # other frames before the hello do not count
+        t0 = time.time()
+        self.assertTrue(c.until(lambda x: x.closed(), 4))
+        self.assertTrue(d.until(lambda x: x.closed(), 2))
+        self.assertTrue(1.8 <= time.time() - t0 <= 3.5)
+        self.assertFalse(c.has("W"))                                      # no 'W' before the hello
+        self.assertIn("no hello within 2 s, closed", r.log())
+
+    def test_first_w_answers_the_hello(self):
+        r = self.relay()
+        c = self.con(r)
+        c.pump(0.5)
+        self.assertEqual(c.seen, [])
+        c.send("B", v1())
+        self.assertTrue(c.until(lambda x: x.has("W")))
+        self.assertEqual(c.seen[0], ("W", bytes([0, 2])))
+
+
+class Bots(Base):
+    def test_bots_alone_never_start(self):
+        r = self.relay("--players", "3", "--start", "1", "--per-ip", "0")
+        bots1 = self.cons(r, v1(bot=1), v1(bot=1), v1(bot=1))
+        bots2 = self.cons(r, *[v2(flags=1)] * 3)
+        self.not_started(*bots1, *bots2, t=2.0)
+        self.assertEqual(bots1[0].last("L"), bytes([0, 3, 0, 0, 255]))
+
+    def test_bots_complete_after_countdown_not_before(self):
+        r = self.relay("--players", "4", "--start", "3", "--bots-per-game", "0", "--per-ip", "0")
+        cs = self.cons(r, v1(bot=1), v1(bot=1), v1(), v1(), gap=0.1)
+        self.not_started(*cs, t=0.8)                                      # two bots and two humans do not fill 4 seats
+        self.started(*cs, n=4, timeout=6)                                 # the end of the countdown completes them
+
+    def test_four_humans_start_at_once_without_bots(self):
+        r = self.relay("--players", "4", "--start", "30", "--per-ip", "0")
+        b, *hs = self.cons(r, v1(bot=1), v1(), v1(), v1(), v1(), gap=0.05)
+        self.started(*hs, n=4, timeout=3)
+        self.not_started(b, t=0.3)
+
+    def test_one_bot_per_game_by_default_oldest_first(self):
+        r = self.relay("--players", "4", "--start", "1", "--per-ip", "0")
+        b0, b1, h = self.cons(r, v1(bot=1), v1(bot=1), v1(), gap=0.1)
+        self.started(h, b0, n=2)                                          # the human and the oldest bot only
+        self.not_started(b1, t=0.5)
+        h2 = self.con(r, v1())
+        self.started(h2, b1, n=2)                                         # the other bot goes with the next human
+
+    def test_bots_closed_when_last_human_leaves(self):
+        r = self.relay("--players", "4", "--start", "1", "--bots-per-game", "0", "--per-ip", "0")
+        b0, b1, h0, h1 = self.cons(r, v1(bot=1), v1(bot=1), v1(), v1(), gap=0.1)
+        self.started(b0, b1, h0, h1, n=4, timeout=6)
+        h0.close()
+        b0.pump(0.6)
+        self.assertFalse(b0.closed())                                     # a human is left: the game goes on
+        h1.close()
+        for b in (b0, b1):
+            self.assertTrue(b.until(lambda c: c.closed()))
+        self.assertIn("no human left", r.log())
+
+    def test_v2_bot_flag(self):
+        r = self.relay("--start", "1", "--per-ip", "0")
+        b, h = self.cons(r, v2(flags=1, mx=4), v2(mx=4), gap=0.1)
+        self.started(b, h, n=2, timeout=6)
+        h.close()
+        self.assertTrue(b.until(lambda c: c.closed()))
+
+
+class HallInfo(Base):
+    def test_l_counts_and_countdown(self):
+        r = self.relay("--players", "4", "--start", "20", "--per-ip", "0")
+        h = self.con(r, v1())
+        self.assertTrue(h.until(lambda c: c.has("L")))
+        self.assertEqual(h.last("L"), bytes([1, 0, 0, 0, 255]))           # one console: no countdown
+        self.con(r, v1(bot=1))
+        self.assertTrue(h.until(lambda c: c.last("L")[:4] == bytes([1, 1, 0, 0]) and 18 <= c.last("L")[4] <= 20), h.seen)
+
+    def test_l_counts_games_of_the_group_only(self):
+        r = self.relay("--per-ip", "0")
+        a, b = self.cons(r, v1(), v1())
+        self.started(a, b)
+        c = self.con(r, v1())
+        self.assertTrue(c.until(lambda x: x.last("L") == bytes([1, 0, 1, 2, 255])), c.seen)
+        other = self.con(r, v1(nid=b"E9"))
+        self.assertTrue(other.until(lambda x: x.has("L")))
+        self.assertEqual(other.last("L"), bytes([1, 0, 0, 0, 255]))
+
+    def test_number_freed_by_a_console_that_leaves(self):
+        r = self.relay("--players", "4", "--start", "20")
+        a = self.con(r, v1())
+        self.assertTrue(a.until(lambda c: c.has("W")))
+        a.close()
+        time.sleep(0.4)
+        b = self.con(r, v1())
+        self.assertTrue(b.until(lambda c: c.has("W", bytes([0, 4]))))
+
+
+class Auth(Base):
+    def test_accepted_hello_in_same_packet_and_split(self):
+        r = self.relay("--secret", "abc")
+        c = self.con(r, v1(), secret=b"abc")
+        self.assertTrue(c.accepted)
+        self.assertTrue(c.until(lambda x: x.has("W", bytes([0, 2]))))
+        d = self.con(r)                                                   # AUTH in pieces, the hello right behind it
+        for piece in (b"AU", b"TH\x03a", b"bc" + bytes([ord("B"), len(v1(nid=b"E7"))]) + v1(nid=b"E7")):
+            d.s.sendall(piece)
+            time.sleep(0.1)
+        d.s.settimeout(3)
+        self.assertEqual(d.s.recv(1), b"")
+        self.assertTrue(d.until(lambda x: x.has("W")))
+
+    def test_secret_from_environment_only_never_logged(self):
+        r = self.relay(env={"RELAY_SECRET": "envsecret"})
+        self.assertTrue(self.con(r, secret=b"envsecret").accepted)
+        self.assertFalse(self.con(r, secret=b"nope").accepted)
+        self.assertNotIn("envsecret", r.log())
+
+    def test_wrong_secret_no_auth_and_timeout_refused(self):
+        r = self.relay("--secret", "right")
+        bad = self.con(r, secret=b"wrong")
+        junk = self.con(r, raw=b"GET / HTTP/1.0\r\n\r\n")
+        silent = self.con(r)
+        self.assertFalse(bad.accepted)
+        self.assertTrue(bad.until(lambda c: c.closed()) and junk.until(lambda c: c.closed()))
+        t0 = time.time()
+        self.assertTrue(silent.until(lambda c: c.closed(), 8))
+        self.assertTrue(4.0 <= time.time() - t0 <= 7.5)
+        for text in ("wrong secret", "no AUTH)", "no AUTH within 5 s"):
+            self.assertIn(text, r.log())
+        self.assertFalse(any(c.has("W") for c in (bad, junk, silent)))
+
+
+class Limits(Base):
+    def test_max_and_refusal_log_rate(self):
+        r = self.relay("--max", "2", "--per-ip", "0", "--pending-per-ip", "0")
+        a, b = self.cons(r, v1(), v1(nid=b"E2"))
+        self.not_started(a, b, t=0.3)
+        for _ in range(4):
+            self.assertTrue(self.con(r).until(lambda x: x.closed()))
+        self.assertEqual(sum("refused" in l for l in r.lines), 1)        # one log line per 10 s
+        a.close()
+        time.sleep(0.4)
+        self.assertTrue(self.con(r, v1()).until(lambda x: x.has("W")))
+
+    def test_per_ip(self):
+        r = self.relay("--per-ip", "3", "--players", "4")
+        cs = self.cons(r, *[v1(nid=bytes([65 + i])) for i in range(3)])
+        self.not_started(*cs, t=0.3)
+        self.assertTrue(self.con(r).until(lambda x: x.closed()))
+        cs[0].close()
+        time.sleep(0.4)
+        self.assertTrue(self.con(r, v1()).until(lambda c: c.has("W")))
+
+    def test_pending_per_ip_counts_consoles_without_hello(self):
+        r = self.relay("--pending-per-ip", "2", "--per-ip", "0")
+        p0, p1 = self.cons(r, None, None)
+        self.not_started(p0, p1, t=0.2)
+        self.assertTrue(self.con(r).until(lambda c: c.closed()))          # a third one with no hello yet: refused
+        self.assertTrue(p0.until(lambda c: c.closed(), 3))                # the silent ones time out (2 s)
+        self.assertTrue(self.con(r, v1()).until(lambda c: c.has("W")))
+
+    def test_pending_per_ip_counts_consoles_without_auth(self):
+        r = self.relay("--secret", "s", "--pending-per-ip", "2", "--per-ip", "0")
+        a, b = self.cons(r, None, None)
+        self.not_started(a, b, t=0.2)
+        self.assertTrue(self.con(r).until(lambda c: c.closed()))
+        self.assertFalse(a.closed())
+
+    def test_empty_halls_forgotten(self):
+        r = self.relay("--players", "4", "--start", "30", "--per-ip", "0", "--pending-per-ip", "0")
+        for i in range(20):
+            c = self.con(r, v1(nid=("n%d" % i).encode()))
+            c.until(lambda x: x.has("W"), 2)
+            c.close()
+        time.sleep(0.8)
+        d = self.con(r, v1(nid=b"n0"))
+        self.assertTrue(d.until(lambda x: x.has("W", bytes([0, 4]))))
+        self.assertIsNone(r.p.poll())
+
+
+class Startup(Base):
+    def test_second_relay_on_busy_port_exits(self):
+        r = self.relay()
+        p = subprocess.run([sys.executable, "-u", RELAY, "--host", HOST, "--port", str(r.port)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(b"cannot listen", p.stdout)
+        self.assertTrue(self.con(r, v1()).until(lambda x: x.has("W")))    # the first relay still serves
+
+    def test_bad_options(self):
+        for bad in ("1", "17"):
+            p = subprocess.run([sys.executable, RELAY, "--port", str(free_port()), "--players", bad],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+            self.assertNotEqual(p.returncode, 0)
+        out = subprocess.run([sys.executable, RELAY, "--help"], stdout=subprocess.PIPE, timeout=10).stdout.decode()
+        self.assertNotIn("--bots-count", out)
+        self.assertNotIn("--bots-stay", out)
+
+    def test_16_players(self):
+        r = self.relay("--players", "16", "--per-ip", "0", "--pending-per-ip", "0")
+        self.started(*self.cons(r, *[v1()] * 16), n=16)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
