@@ -1,0 +1,47 @@
+The source of this program
+==========================
+
+Mednafen 1.32.1 (GPL-2.0-or-later, see COPYING) with saturn-online's links
+for the Sega Saturn: the NetLink modem cartridge (nlmodem.cpp, nlmodem.h),
+antime's USB dev cartridge (usbcart.cpp, usbcart.h), the rear serial port
+(scilink.cpp, and changes to the SH-2's sh7095.inc and sh7095.h that
+apply_patch.py makes), and tcpend.h, which they share. All in this folder.
+
+Mednafen's source: mednafen-1.32.1.tar.xz, from
+  https://mednafen.github.io/releases/files/mednafen-1.32.1.tar.xz
+and on the saturn-online Releases page, next to this package.
+SHA256: de7eb94ab66212ae7758376524368a8ab208234b33796625ca630547dbc83832
+
+The addition is the content of this folder, which is the mednafen/ folder of
+https://github.com/N0rt0N85/saturn-online at the tag of this release.
+
+Only the Saturn is built:
+  NOT_SATURN="--disable-apple2 --disable-gb --disable-gba --disable-lynx
+    --disable-md --disable-nes --disable-ngp --disable-pce --disable-pcfx
+    --disable-psx --disable-sasplay --disable-sms --disable-snes
+    --disable-ssfplay --disable-vb --disable-wswan"
+
+Windows, MSYS2 MINGW64 shell:
+  tar -xJf mednafen-1.32.1.tar.xz
+  python3 apply_patch.py mednafen --msys2
+  cd mednafen
+  ./configure --enable-ss $NOT_SATURN --disable-nls --disable-alsa --disable-jack
+  make -j4 LDFLAGS="-static-libgcc -static-libstdc++"
+  strip src/mednafen.exe
+then the DLLs it names (objdump -p) copied next to it from mingw64/bin:
+SDL2, libFLAC, libogg-0, libiconv-2, libwinpthread-1, zlib1.
+
+macOS (arm64, Homebrew: sdl2 flac libogg; Mednafen's own copies of lzo, zstd
+and libmpcdec; the flags below do without pkg-config):
+  tar -xJf mednafen-1.32.1.tar.xz
+  python3 apply_patch.py mednafen
+  cd mednafen
+  ./configure --enable-ss $NOT_SATURN --disable-pce-fast --disable-snes-faust \
+    --disable-nls CPPFLAGS=-I/opt/homebrew/include LDFLAGS=-L/opt/homebrew/lib \
+    FLAC_CFLAGS=" " FLAC_LIBS=-lFLAC
+  make -j4
+  sh bundle_macos.sh src/mednafen <package folder>
+Leave --prefix at its default: configure writes it into the program.
+
+The libraries next to the program (bin/ on Windows, lib/ on macOS), their
+versions, licences and sources: licenses/README.txt of the package.

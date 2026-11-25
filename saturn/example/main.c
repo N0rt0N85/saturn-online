@@ -3,7 +3,7 @@
  * both consoles run the same game from the inputs that travel (netplay.h).
  *
  * The rule that makes it work: the game state (the squares) only changes from np_rec(), never from the local pad, and
- * only by the number of fields np_step() returns.
+ * only by the number of fields np_step() returns. Where the squares start comes from player 0, through np_share().
  */
 #include <jo/jo.h>
 #include "../netlink.h"
@@ -16,6 +16,10 @@
 #ifndef EXAMPLE_AUTO
 #define EXAMPLE_AUTO    0               /* 1: a test console that calls by itself and plays a scripted pad */
 #endif
+#ifndef EXAMPLE_LINK
+#define EXAMPLE_LINK    1               /* the link an EXAMPLE_AUTO disc uses: 1 NetLink, 2 link cable, 3 USB cartridge,
+                                           4 serial port to a PC (a disc for players offers all four on its title) */
+#endif
 
 #define REC_UP    1                     /* rec[0]: the D-pad */
 #define REC_DOWN  2
@@ -24,6 +28,7 @@
 #define SPEED     2                     /* pixels per field */
 
 static enum { TITLE, PLAYING, MESSAGE } state = TITLE;
+static int use_link;                    /* EXAMPLE_LINK's values */
 static const char *message;
 static int wait_fields;                 /* on the title (EXAMPLE_AUTO) or the message */
 static int square_x[NP_MAXP], square_y[NP_MAXP];
@@ -101,9 +106,10 @@ static int idle(int st)
 {
     char b[48];
     if (st == NP_ST_MODEM)
-        line(12, "STARTING THE NETLINK...");
+        line(12, "STARTING THE LINK...");
     else if (st == NP_ST_DIAL)
-        line(12, "CALLING " EXAMPLE_NUMBER "...");
+        line(12, use_link == 1 ? "CALLING " EXAMPLE_NUMBER "..." : use_link == 2 ? "LOOKING FOR THE OTHER SATURN..."
+                 : "CALLING THE PC BRIDGE...");
     else
     {
         line(12, "WAITING FOR ANOTHER PLAYER");
@@ -111,7 +117,7 @@ static int idle(int st)
         line(14, b);
         line(17, EXAMPLE_AUTO ? "" : "B: CANCEL");
     }
-    return !EXAMPLE_AUTO && st == NP_ST_HALL && jo_is_pad1_key_pressed(JO_KEY_B);
+    return !EXAMPLE_AUTO && jo_is_pad1_key_pressed(JO_KEY_B);
 }
 
 static void show_message(const char *m)
@@ -122,20 +128,47 @@ static void show_message(const char *m)
     state = MESSAGE;
 }
 
-static void go_online(void)
+/* why np_connect found no game */
+static const char *no_game(void)
 {
+    switch (np_fail)
+    {
+        case NP_FAIL_NETLINK:  return "NO NETLINK IN THE CARTRIDGE SLOT";
+        case NP_FAIL_MODEM:    return "THE NETLINK DOES NOT ANSWER";
+        case NP_FAIL_DIALTONE: return "NO PHONE LINE";
+        case NP_FAIL_BUSY:     return "THE NUMBER IS BUSY";
+        case NP_FAIL_ANSWER:   return use_link == 2 ? "NO OTHER SATURN ON THE CABLE" : "NOBODY ANSWERED THE CALL";
+        case NP_FAIL_RELAY:    return use_link == 2 ? "THE OTHER SATURN PLAYS ANOTHER GAME" : "THE RELAY CLOSED THE LINE";
+        case NP_FAIL_HALL:     return "NOBODY CAME TO PLAY";
+        default:               return "THE LINE LOST BYTES";
+    }
+}
+
+static void go_online(int which)
+{
+    static const nl_link *const links[5] = {0, &nl_netlink, &nl_taisen, &nl_usbcart, &nl_serial};
+    unsigned char start[1];
     int p, r;
+    use_link = which;
+    nl_use = links[which];
     jo_clear_screen();
     r = np_connect(EXAMPLE_NUMBER, EXAMPLE_GAME_ID, 2, 2, idle);
     if (r <= 0)
     {
-        show_message(r == 0 ? "NO GAME: CHECK THE NETLINK AND THE LINE" : "CANCELLED");
+        show_message(r == 0 ? no_game() : "CANCELLED");
+        return;
+    }
+    start[0] = (unsigned char)nl_fields;        /* player 0 chooses, every console gets its choice */
+    if (!np_share(start, 1))
+    {
+        np_stop();
+        show_message("THE OTHER PLAYER LEFT");
         return;
     }
     for (p = 0; p < NP_MAXP; p++)       /* every console starts from the same state */
     {
         square_x[p] = -60 + 40 * p;
-        square_y[p] = 0;
+        square_y[p] = (int)(start[0] % 101) - 50;
     }
     last_fields = nl_fields;
     jo_clear_screen();
@@ -175,7 +208,8 @@ static void play(void)
     {
         np_stop();
         show_message(np_end == NP_END_LEFT ? "THE OTHER PLAYER LEFT"
-                     : np_end == NP_END_LINE ? "LINE LOST" : "NO NEWS FROM THE OTHER CONSOLE");
+                     : np_end == NP_END_LINE ? "LINE LOST"
+                     : np_end == NP_END_LOST ? "BYTES LOST ON THE LINE" : "NO NEWS FROM THE OTHER CONSOLE");
         return;
     }
 
@@ -221,10 +255,26 @@ static void frame(void)
     switch (state)
     {
         case TITLE:
-            line(10, "SATURN-ONLINE: SQUARES");
-            line(14, EXAMPLE_AUTO ? "" : "PRESS START TO PLAY ONLINE");
-            if (EXAMPLE_AUTO ? ++wait_fields > 120 : jo_is_pad1_key_down(JO_KEY_START))
-                go_online();
+            line(8, "SATURN-ONLINE: SQUARES");
+            if (EXAMPLE_AUTO)
+            {
+                if (++wait_fields > 120)
+                    go_online(EXAMPLE_LINK);
+                break;
+            }
+            line(13, "START  ONLINE, BY THE NETLINK  ");
+            line(15, "X      THE LINK CABLE          ");
+            line(17, "Y      ONLINE, BY THE USB CART ");
+            line(19, "Z      ONLINE, BY THE SERIAL   ");
+            line(20, "       PORT AND A PC           ");
+            if (jo_is_pad1_key_down(JO_KEY_START))
+                go_online(1);
+            else if (jo_is_pad1_key_down(JO_KEY_X))
+                go_online(2);
+            else if (jo_is_pad1_key_down(JO_KEY_Y))
+                go_online(3);
+            else if (jo_is_pad1_key_down(JO_KEY_Z))
+                go_online(4);
             break;
         case PLAYING:
             play();

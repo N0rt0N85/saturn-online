@@ -5,7 +5,9 @@ Enough to write the console side of a game. The relay only uses single bytes; ev
 ## Transport and frames
 
 One TCP connection per console, kept open for the whole session. A console reaches the relay through the NetLink modem (a
-DreamPi or a PC bridge opens the TCP connection) or through Mednafen's NetLink-modem cartridge (`MDFN_NLMODEM=host:port`).
+DreamPi or a PC bridge opens the TCP connection), through a PC bridge on a wire without a modem ("Through a PC bridge",
+below), or through Mednafen's NetLink-modem cartridge (`MDFN_NLMODEM=host:port`). Two consoles on the link cable need no
+relay ("The link cable").
 
 Everything, both ways, is a frame:
 
@@ -55,12 +57,14 @@ order of arrival), right before `G`. **Keep the last `W` received before `G`.** 
 
 `G` go, `[players]`. The game starts now. Nobody joins a game that has started: a late console waits in the next hall.
 
-`Q` a console left, `[its number]`, sent to the others of a game when one leaves, is cut, or stops reading for 2 s. The game
-goes on, your game decides what a missing console means.
+`Q` a console left, `[its number]`, sent to the others of a game when one leaves, is cut, or does not read what the relay
+sends (see the limits). Every frame that console sent before reaches the others before its `Q`, so they all know its last
+frame. The game goes on, your game decides what a missing console means (`saturn/netplay.c` ends the game at the first step
+the leaver did not send, or with `np_play_on` goes on without it).
 
 `L` hall info, `[humans waiting][bots waiting][games running in your group][consoles playing in them][seconds before start]`,
 sent in the hall each time it changes. Seconds: 255 no start planned (no human, too few consoles, or waiting for the hall to
-fill), 0 starting now, else the seconds left (rounded up) of the `--start` countdown. Counts stop at 255. Use it for a waiting
+fill), 0 starting now, else the seconds left (rounded up) of the `--start` countdown (10 s by default). Counts stop at 255. Use it for a waiting
 screen.
 
 ## In a game
@@ -76,8 +80,8 @@ The sender number is the one of its final `W`. The sender does not get its frame
 
 1. It holds at least one human (bot flag clear), and
 2. it is full (`seats` consoles; with `--start`, `seats` humans), or
-3. with `--start S`: it would start with at least the minimum (2 for protocol 1, `min` for protocol 2) and no human arrived
-   for S seconds. Bots arriving do not restart the countdown.
+3. with `--start S` (10 by default; 0 waits for a full hall): it would start with at least the minimum (2 for protocol 1,
+   `min` for protocol 2) and no human arrived for S seconds. Bots arriving do not restart the countdown.
 
 A game takes the humans in arrival order (at most `seats`), then the bots that have waited longest, up to the free seats and
 `--bots-per-game` (default 1, 0 = no limit). The others stay in the hall. When the last human of a game leaves, its bots are
@@ -89,11 +93,13 @@ closed (they are expected to redial).
 |------|-------|
 | `B` after connecting | 2 s, else closed |
 | AUTH complete | 5 s, else closed |
-| A send the console does not read | 2 s, then the console is dropped |
+| A console that does not read | dropped when what the relay queued for it has not moved for 2 s, or passes 64 KB. Nobody else waits for it |
+| A line that vanished without closing | TCP keepalive: dropped after about 90 s (60 s idle, then 3 probes 10 s apart) |
 | Connections | `--max` 200, `--per-ip` 8, `--pending-per-ip` 4 (no AUTH or `B` yet) |
 | Connections authenticating | 16 |
 
-A refused connection is closed at once, with no answer. There is no keepalive: a lockstep game notices a dead line by itself.
+A refused connection is closed at once, with no answer. The protocol has no keepalive of its own: a lockstep game notices a
+dead line by itself.
 
 ## Typical sequence
 
@@ -101,4 +107,35 @@ A refused connection is closed at once, with no answer. There is no keepalive: a
 2. Read `W` (hall), then `L` frames: show the hall. Ignore the rest.
 3. Read `W` then `G`: the game starts. Keep that `W`.
 4. Play: send frames, read the others' frames with their sender number. On `Q`, handle the missing console.
-5. Close the connection to leave.
+5. Close the connection to leave. Read what is left first, or half-close and read to the end: a TCP connection closed with
+   unread bytes is reset, and the relay may lose the frames you sent last.
+
+## Through a PC bridge
+
+A console without a modem (antime's USB dev cartridge, or the rear serial port through a USB serial adapter) reaches the
+relay through [bridge/serial_bridge.py](bridge/) on a PC. Over that wire, before the relay's frames:
+
+1. The console sends `AGZCALL1`, again every second, until the bridge answers `AGZw` (it is there and joins the relay). No
+   `AGZw` within 3 s: no bridge.
+2. The bridge connects to the relay (with AUTH when it has a secret), then answers `AGZo`: from the next byte on, the wire
+   carries the relay's frames both ways, untouched, as after a modem's CONNECT. Or `AGZu` (the relay cannot be reached),
+   `AGZr` (it refused the secret). The console waits 15 s at most.
+3. The line's end, either way, is a frame of type 0 and length 0, a type no frame has. The bridge sends it when the relay
+   closes; the console sends it when it hangs up, and the bridge then leaves the relay, which sends the others `Q`. A new
+   `AGZCALL1` also ends the call before it (the console was reset).
+
+There is no carrier on such a wire: a dead console is noticed by the others' silence (`NP_SILENT_SECONDS`).
+
+## The link cable
+
+Two consoles on Sega's link cable (the rear serial port of each) play without relay and without PC: each plays the
+relay's part for the other ([saturn/nlpipe.c](saturn/nlpipe.c)).
+
+1. Each console sends `AGZ1` and a number of 4 bytes, big-endian, every 100 ms, until it has the other's; then `AGZ2` and
+   its number, once. Every byte after the other's `AGZ2` is a frame. The lower of the two `AGZ2` numbers is player 0. A
+   console that receives its own number (two consoles that drew alike) draws another.
+2. Each console sends its `B` as to a relay. When both are known and alike (protocol 2, the same delay and game id, a
+   minimum of 2 seats at most and a maximum of 2 at least), each console makes the relay's `W` `[its number][2]` and `G`
+   `[2]` itself. Unlike: the line closes.
+3. Then each console's frames go to the other as they are, `[type][length][payload]`, and the receiver hands them on in
+   the relay's form, `[type][length + 1][sender][payload]`. The line's end (type 0, length 0) becomes the relay's `Q`.

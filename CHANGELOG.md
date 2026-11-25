@@ -1,0 +1,64 @@
+# Changes
+
+The relay and its protocol keep working with the discs of every version: nothing on the wire changed.
+
+## 1.0.0, 2026-11-25
+
+From the review of a game that integrated the kit, checked one point at a time in the code and by tests.
+
+**Relay**
+
+- Sockets never block. A console that stopped reading used to freeze the whole relay for 2 s at each send, every game
+  included (measured: a round trip in another game went from a few ms to 1.9 s). Each console now has its own queue; it
+  is dropped when the queue has not moved for 2 s or passes 64 KB, and nobody else waits.
+- `--start` is 10 s by default: a game of 2 to 4 players used to wait for 4 forever unless the relay was started with
+  `--start`.
+- TCP keepalive: a console whose line vanished without closing leaves the hall after about 90 s.
+- IPv6 (`--host ::`), and `--hide-addresses` to log a hash instead of each address.
+- A game's progress is logged once a minute, not every 2000 frames (a console that floods could fill the log).
+
+**Console side** (`NP_VERSION` 10000)
+
+- `np_connect` calls the waiting screen during the modem's start and the call too, not only in the hall, and the player
+  can cancel the call. The answer to the dial now comes by interrupt, so the waiting screen may wait for a frame.
+- `np_fail` says why `np_connect` found no game (no NetLink, no line, busy, no answer, relay closed the line, nobody
+  came, bytes lost). `nl_error` does the same for `nl_open` and `nl_dial`.
+- A lost byte ends the game at once (`NP_END_LOST`) instead of 30 s of silence; so does a frame that cannot be (another
+  build with the same game id).
+- A console that leaves: the game ends at the first step it did not send, the same on every console. With
+  `np_play_on` it goes on without it, `np_present()` telling from which step.
+- `np_delay` chooses the input delay when connecting (`NP_DELAY` is its default): a long line no longer caps the game
+  at 2 steps of its latency.
+- `np_share()`: player 0 sends the game's settings (track, seed, options) to every console before the first step.
+- `np_waiting`: a hook called while `np_step` waits for another console, to draw and to give up.
+- `NP_MAXP` (players at most) can be changed, up to the relay's 16; the build checks that the receive buffer holds what
+  the others can send meanwhile (`NL_RX_BYTES`, now 2048).
+- `nl_close` sends what is queued before hanging up: a console that stopped right after its last step could lose it.
+- `np_rec()` of a player out of range gives zeros; `nl_lost` and `nl_bytes_in` are volatile; the code compiles as C89
+  to C++23 without a warning.
+- `saturn/pc/`: the console side on a PC, over TCP, and `run_tests.py`, which plays games against the relay.
+
+**Three more links** (from Aguzzino's NETSCI.C and NETUSB.C, the latter asked for by XL2), chosen by `nl_use`:
+
+- `nl_usbcart` (`nlusb.c`): antime's USB dev cartridge, to a PC.
+- `nl_serial` (`nlserial.c`): the rear serial port, to a PC through a USB serial adapter.
+- `nl_taisen` (`nlserial.c`): the link cable between two Saturns, two players, no relay and no PC; each console plays the
+  relay's part, and checks that the other plays the same game with the same settings.
+- `nlpipe.c`, which they share: the call to the PC bridge and the cable's game. It also runs on a PC (`pc/`, `NL_PC_LINK`),
+  so both are tested without a Saturn. What Aguzzino's versions lacked: the cable compares the hellos; it no longer takes
+  a map's ten silent seconds for a lost line; two identical consoles (two emulators) that draw the same number draw
+  again, where they waited for ever; the waiting screen, not a pad read in the driver, cancels.
+- `bridge/serial_bridge.py`, the PC bridge: finds the cartridge itself (libusb as SatLink does, or FTDI's driver; never a
+  PC's own serial port), reads without the 50 ms wait a serial read of 4096 bytes had, closes the relay's connection
+  gently (a reset could lose the last frames), and waits for the cartridge again when it goes away. Its tests play the
+  cartridge's chip with a stand-in for pyusb. (XL2's first try found the first two.)
+
+**Mednafen**: the patch adds antime's USB cartridge (`-ss.cart usbcart`) and the rear serial port (`MDFN_SCILINK`), both
+bridged to TCP: two Mednafens make a link cable. The README gives the source's address and hash, and a Saturn-only build
+(faster, 14 MB once stripped). The Release carries it built for Windows (x64) and macOS (Apple Silicon), with the
+licence of every library it ships, and the Squares discs.
+
+## 0.1.0, 2026-11-24
+
+First publication: the relay (protocols 1 and 2), the Mednafen NetLink cartridge, the console side and the Squares
+example.

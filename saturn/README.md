@@ -1,18 +1,21 @@
 # Console side
 
-Two small C files to put in your Saturn game:
+Small C files to put in your Saturn game:
 
-- **`netlink.c`** drives the NetLink modem: power it on, dial, send and receive bytes. Received bytes are taken by
-  interrupt, so nothing is lost while your game draws or loads.
-- **`netplay.c`** plays an online game through the [relay](../relay/): it says hello, waits in the hall, then runs the
-  game in lockstep. Every step, each console sends its player's pad and plays everyone's pads.
+- **`netplay.c`** plays an online game: it says hello to the [relay](../relay/), waits in the hall, then runs the game in
+  lockstep. Every step, each console sends its player's pad and plays everyone's pads.
+- **`netlink.c`** is the line under it, by default the NetLink modem: power it on, dial, send and receive bytes. From the
+  dial on, received bytes are taken by interrupt, so nothing is lost while your game draws or loads.
+- **Other links**, if your game offers them ([The links](#the-links)): `nlusb.c` (antime's USB dev cartridge, to a PC),
+  `nlserial.c` (the rear serial port, to a PC or to another Saturn by the link cable), both with `nlpipe.c`.
 
-Plain C, with no SDK and no C library. MIT licence. [`example/`](example/) is a whole game in about 250 lines: each
-console moves a square.
+Plain C (C89 to C++23), with no SDK and no C library. MIT licence. [`example/`](example/) is a whole game in about 300
+lines: each console moves a square. [`pc/`](pc/) runs the same `netplay.c` on a PC, without a Saturn or an emulator.
 
 ## Add it to your game
 
-**1. Compile the four files with your game.** C++ games include the headers as they are.
+**1. Compile `netplay.c` and `netlink.c` with your game**, and the files of the other links you offer. C++ games include
+the headers as they are.
 
 **2. Give the kit its clock.** Call `nl_vblank()` once per video field, from your V-blank interrupt:
 
@@ -30,12 +33,13 @@ Without it, `np_connect` never gets past "starting the modem".
 ```c
 #define MY_NUMBER "1994XX"                      /* your relay's number: see "The number and the game id" */
 int r = np_connect(MY_NUMBER, "MYGAME01", 2, 2, my_waiting_screen);
-/* 1: the game starts, np_players and np_local are set. 0: no game. -1: the player cancelled */
+/* 1: the game starts, np_players and np_local are set. 0: no game, np_fail says why. -1: the player cancelled */
 ```
 
-`my_waiting_screen(state)` is called about once a field while the kit waits: draw your waiting screen there and return
-nonzero to cancel. `state` is `NP_ST_MODEM`, `NP_ST_DIAL` or `NP_ST_HALL`; in the hall, `np_hall[0]` is the number of
-players waiting.
+`my_waiting_screen(state)` is called about once a field while the kit waits: while the modem starts (`NP_ST_MODEM`, a
+second or more), while it calls (`NP_ST_DIAL`, up to 40 s on a real line) and in the hall (`NP_ST_HALL`, where
+`np_hall[0]` is the number of players waiting). Draw your waiting screen there: it may wait for the next frame
+(`slSynch()`, `SRL::Core::Synchronize()`). Return nonzero to cancel, in any of the three.
 
 **4. Each step of your game**, once per frame, where you used to read the pad:
 
@@ -57,15 +61,18 @@ if (np_sums_due()) {
 }
 ```
 
+A game with a fixed step (every step is one frame of game time, whatever the console took) passes 1 and ignores what
+`np_step` returns.
+
 ## The rules of lockstep
 
 Every console runs the whole game, and only the pads travel. The consoles stay identical if they all do exactly the
 same thing with the same inputs:
 
 - **Change the game state only from `np_rec()`**, never from the local pad, and in the same order on every console.
-- **Move by `fields`**, the step length `np_step` returns (player 0's, the same everywhere), not by your own timer.
+- **Move by `fields`**, the step length `np_step` returns (the same everywhere), not by your own timer.
 - **Start from the same state**: reset everything after `np_connect`, whatever was played before. Use the same random
-  seed everywhere (a constant, or one that player 0 sends in its first record).
+  seed everywhere (see "Before the first step").
 - **Keep machine-dependent things out of the state**: timers, the pad read directly, uninitialised memory, the order
   of loading.
 - **Drawing may differ, the state may not.** Particles and other effects that never touch the game can do what they
@@ -73,14 +80,96 @@ same thing with the same inputs:
 
 The checksums tell you when a rule was broken: show `np_desync` while you develop.
 
+## Before the first step
+
+The track, the seed, the options: one console decides, the others follow.
+
+- **`np_share(data, n)`**, right after `np_connect`, on every console: player 0 sends `n` bytes (254 at most), every other
+  console waits for them and finds them in `data`. The example shares where the squares start.
+- **Each player's own choice** (a character, a car) can travel in its first record. Steps 0 to `np_delay` all play the
+  record of the first `np_step` call (nobody read an input `np_delay` steps before step 0), so read the choices at
+  step 0 and ignore the pads until step `np_delay` has been played.
+- **Choices that must match** (a version, a rule set) belong in the game id: consoles with different ids never meet.
+
+## When a console leaves
+
+The relay forwards everything a console sent, then tells the others it left. So every console knows the last step that
+console sent, and they all react at the same step:
+
+- by default the game ends there: `np_step` returns 0 with `np_end = NP_END_LEFT`;
+- with `np_play_on = 1` (set before `np_connect`) the game goes on: `np_present(p)` turns 0 for that player from the
+  next step, on every console at once, and `np_rec(p)` gives zeros. Play it as you like, with a bot for example, as
+  long as every console does the same.
+
+While `np_step` or `np_share` waits for another console, `np_waiting(fields)` is called about once a field if you set
+it: show "waiting for player 2" there, and return nonzero to give up (`np_end = NP_END_QUIT`).
+
+## The line: delay and speed
+
+An input is played `np_delay` steps after it is read, so it has that long to reach the other consoles. If the line is
+slower, every console waits for it: a step cannot last less than (one-way latency) / `np_delay`. At 60 steps a second,
+with 100 ms between two consoles, a delay of 2 gives about 20 steps a second, a delay of 6 the full 60. Set `np_delay`
+before `np_connect` (1 to `NP_DELAY_MAX`, 2 by default): for instance an option "LAN: 2, Internet: 6". Only consoles
+with the same delay meet. `np_waited` counts the fields `np_step` spent waiting: if it grows, the delay is too short.
+
+The NetLink's serial port carries 2880 bytes a second each way at 28800 baud, 1440 at 14400 (a Japanese NetLink). Each
+step, with `R = NP_REC_BYTES` and `C` consoles, a console sends `5 + R` bytes and receives `(C - 1) x (6 + R)`, plus
+the checksums (about 5 % more). With the default 4-byte record at 60 steps a second:
+
+| Consoles | Received per second | 28800 baud | 14400 baud |
+|---|---|---|---|
+| 2 | 600 bytes | 21 % | 42 % |
+| 3 | 1200 bytes | 42 % | 83 % |
+| 4 | 1800 bytes | 63 % | too much |
+
+## The links
+
+| Link | Compile | Set before `np_connect` | What the player needs | Players |
+|---|---|---|---|---|
+| The NetLink modem | `netlink.c` | nothing (`nl_use = 0`) | a NetLink, and a DreamPi or a PC with a modem | 2 to `NP_MAXP`, by a relay |
+| antime's USB dev cartridge | `nlusb.c`, `nlpipe.c` | `nl_use = &nl_usbcart` | the cartridge, and a PC running the [bridge](../bridge/) | 2 to `NP_MAXP`, by a relay |
+| The rear serial port, to a PC | `nlserial.c`, `nlpipe.c` | `nl_use = &nl_serial` | a USB serial adapter on the port, and the bridge | 2 to `NP_MAXP`, by a relay |
+| The link cable | `nlserial.c`, `nlpipe.c` | `nl_use = &nl_taisen` | a second Saturn and the link cable | 2, no relay, no PC |
+
+Everything else (`np_connect`, `np_step`, the rules) is the same on every link, and through a relay consoles on different
+links play together: a USB cartridge against a NetLink. A game may offer several links: the example's title does.
+
+### The link cable and the serial port
+
+Both are the Saturn's rear "communications connector": the master SH-2's own serial port (its SCI).
+
+- **The rate**: `f / (128 (NL_SCI_BRR + 1))` bit/s, `f` the CPU's clock, which the video mode sets: with `NL_SCI_BRR` 3,
+  52489 bit/s in the 320 and 640 modes, 55930 in the 352 and 704 modes (NTSC). Two consoles on a cable must use the same
+  mode, or their rates differ by 6.5 % and they cannot understand each other. `nl_baud` shows the rate for the 320 modes;
+  a game in the 352 modes defines `NL_SCI_HZ=28636360` so that it shows the right one (the bridge's `--baud` needs it).
+- **One byte of buffer**: the port holds a single received byte, so `nlserial.c` takes each one by interrupt, at priority
+  `NL_SCI_LEVEL` (15, the highest). A game that keeps interrupts masked for more than two bytes' time (0.4 ms at 52489
+  bit/s) loses bytes, and the game ends (`NP_END_LOST`). Not yet measured on a console.
+- **On the cable** each console plays the relay's part: they find each other (`np_connect` waits up to 60 s for the
+  other console, and the waiting screen can cancel), compare their hellos (the same game id and delay, two players
+  allowed) and start. `np_hall` stays empty. Unlike hellos close the line: `NP_FAIL_RELAY`.
+- **The pins**: the official cable is Sega's HSS-0107. Which pin of the rear connector carries what is not documented
+  here; a home-made cable (a 3D-printed plug, 5 wires, photos only):
+  [tzmwx/SegaSaturn-Taisen-Link-Cable](https://github.com/tzmwx/SegaSaturn-Taisen-Link-Cable). Measure before wiring an
+  adapter to a PC. The Saturn's output reaches nearly 5 V.
+
+### The USB cartridge
+
+antime's USB dev cartridge ([its page](https://antime.kapsi.fi/sega/usbcart/usbcart.html)) is an FTDI FT245R on the A-bus.
+Nothing to set: no modem, no rate. Nothing is lost either: while the chip's buffer towards the Saturn is full, the PC
+waits. The PC's side is the [bridge](../bridge/), which also explains its drivers. Not known: whether a game boots from
+its CD with the cartridge in the slot (the cartridge has its own flash).
+
 ## The number and the game id
 
 - **The game id** (16 characters at most) keeps games apart. The relay only puts consoles with the same id, the same
-  `NP_DELAY` and the same number of seats in a game, so many games can share one relay. Change the id whenever your
-  game's logic or its record changes: old and new discs will never meet.
+  delay and the same number of seats in a game, so many games can share one relay. Change the id whenever your game's
+  logic or its record changes: old and new discs will never meet.
+- **The seats**: `np_connect(..., min, max, ...)`. A hall with `max` players starts at once; with fewer (but at least
+  `min`), it starts when no one new has come for 10 s (the relay's `--start`).
 - **The number** chooses the relay at the other end of the phone line. Make it a setting of your game (a `#define`, or
   an option), and give each relay its own number.
-  - In Mednafen, every number reaches the relay named by `MDFN_NLMODEM`.
+  - In Mednafen and with [`pc/`](pc/), every number reaches the relay named by `MDFN_NLMODEM`.
   - A DreamPi runs the NetLink tunnel of [eaudunord/Netlink](https://github.com/eaudunord/Netlink), which reads
     `[server:1994XX]` blocks from its `netlink_config.ini`: dialing `1994XX` connects to that block's relay. The DreamPi
     downloads that file from eaudunord/Netlink when it updates, so the codes are handed out there: in November 2026,
@@ -102,18 +191,55 @@ The checksums tell you when a rule was broken: show `np_desync` while you develo
 
 ## Settings
 
-Change them with `-D` for the whole build. They must be the same on every console of a game, so change the game id
-with them.
+Change them with `-D` for the whole build. Those marked "same" must be the same on every console of a game, so change
+the game id with them.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `NP_REC_BYTES` | 4 | Bytes of one player's input per step, 1 to 251 |
-| `NP_DELAY` | 2 | Steps between reading an input and playing it. It hides the line's latency: 2 steps at 60 steps a second is 33 ms |
-| `NP_SUMS` | 1 | Checksums per check (bit `k` of `np_desync_which` tells which one differed) |
-| `NP_SUM_EVERY` | 20 | Steps between two checks |
+| `NP_REC_BYTES` | 4 | Same. Bytes of one player's input per step, 1 to 251 |
+| `NP_DELAY` | 2 | The default of `np_delay` |
+| `NP_DELAY_MAX` | 7 | The largest `np_delay`. Up to 15 doubles the records kept |
+| `NP_MAXP` | 4 | Players at most, 2 to 16. Above 10, raise `NL_RX_BYTES` too (the build says so) |
+| `NP_SUMS` | 1 | Same. Checksums per check (bit `k` of `np_desync_which` tells which one differed) |
+| `NP_SUM_EVERY` | 20 | Same. Steps between two checks |
 | `NP_HALL_SECONDS` | 180 | Time in the hall before `np_connect` gives up |
+| `NP_SILENT_SECONDS` | 30 | Time without news from a console before `np_step` ends the game |
+| `NL_RX_BYTES` | 2048 | Bytes received and not yet read, a power of two. It must hold what the others send while your game does not call `np_step` (a level load): the build checks it |
+| `NL_TX_BYTES` | 1024 | Bytes queued for the line, a power of two |
+| `NL_SCI_BRR` | 3 | The serial port's rate divider (see the cable). Same on both ends of a cable |
+| `NL_SCI_LEVEL` | 15 | The serial port's interrupt priority |
+| `NL_SCI_HZ` | 26874100 | The CPU's clock, for `nl_baud` only: 28636360 in the 352 and 704 modes |
 
-`NP_MAXP` is 4 players at most.
+`NP_VERSION` is this kit's version (10000 for 1.0.0). The relay and its protocol do not change with it.
+
+## When it does not work
+
+| What you see | Why, and what to do |
+|---|---|
+| `np_connect` returns 0 | `np_fail` says why: `NP_FAIL_NETLINK` (no NetLink in the slot), `NP_FAIL_MODEM` (it does not answer), `NP_FAIL_DIALTONE` (no line: a DreamPi gives one), `NP_FAIL_BUSY`, `NP_FAIL_ANSWER` (nobody answered: in Mednafen, no relay at `MDFN_NLMODEM`), `NP_FAIL_RELAY` (answered, then closed: the relay refused the console, a wrong secret, or the DreamPi could not reach the relay), `NP_FAIL_HALL` (nobody came), `NP_FAIL_LOST` |
+| Stuck on "starting the modem" | The V-blank clock is not hooked (step 2) |
+| The cable: `NP_FAIL_ANSWER` | No other Saturn called within 60 s: the other console is not calling, the cable is out, or the two games use different video modes (two rates) |
+| The cable: `NP_FAIL_RELAY` | The other Saturn plays another game, or the same with another delay |
+| The USB cartridge or the serial port: `NP_FAIL_ANSWER` | No bridge answered within 3 s: it is not running, or it does not see the cartridge (its window says why) |
+| The same: `NP_FAIL_RELAY` | The bridge could not reach the relay, or the relay refused its secret |
+| Two consoles never meet | Different game id, delay or seats; or two relays. The relay's log shows each console's group: `[v2 d2 2-2 MYGAME01]` |
+| A 2-4 game never starts with 2 or 3 | The relay was started with `--start 0`: it then waits for a full hall |
+| `np_desync >= 0` | A rule of lockstep was broken. Compare the two consoles' state at that step |
+| `nl_lost > 0`, `np_end = NP_END_LOST` | Bytes were lost: the game cannot go on, the consoles would disagree. The serial port overflowed (interrupts masked for long), `NL_RX_BYTES` was too small, or two discs of different builds share a game id |
+| `np_end = NP_END_SILENT` | A console stopped sending for `NP_SILENT_SECONDS`: a crash, or a load longer than that |
+
+## Testing on a PC
+
+[`pc/`](pc/) has `netlink_pc.c`, the same functions as `netlink.c` over a TCP socket, for Windows, Linux and macOS.
+Compiled with `netplay.c` and your game's logic, it plays against the relay like a console (and against consoles):
+`MDFN_NLMODEM` names the relay, its clock is a thread. `pc/run_tests.py` uses it to test the kit:
+
+    python3 saturn/pc/run_tests.py          # Windows: py saturn\pc\run_tests.py
+
+It builds `squares_pc` (the example's game without a screen) with `gcc` or `$CC` and plays games of two to four
+consoles against the relay: lockstep, delays, `np_share`, a console that leaves, a lost byte, a desync, a console that
+stalls. `NL_PC_LINK` lets a PC console stand for the other links too: `bridge` (behind the [bridge](../bridge/), as the
+USB cartridge or the serial port) and `cable` (two PC consoles, no relay), both running `nlpipe.c` as a Saturn does.
 
 ## The example
 
@@ -122,15 +248,19 @@ to `saturn-online`, or set `JOENGINE` to its path, then run `compile.bat` (Windo
 a relative path, as in Jo Engine's own samples: with an absolute one, the `mkisofs` of Jo Engine's Windows tools stops
 with "Missing pathspec".
 
-The result is `game.iso` and `game.cue`. To play it, see "Try it" in the [main README](../README.md). Built with
+The result is `game.iso` and `game.cue`. To play it, see "Try it" in the [main README](../README.md). Its title offers
+the four links: START the NetLink, X the link cable, Y the USB cartridge, Z the serial port. Built with
 `EXAMPLE_DEFS=-DEXAMPLE_AUTO=1` (an environment variable, or on make's command line), the disc calls by itself and plays
-a scripted pad: a second console to test against when you are alone.
+a scripted pad: a second console to test against when you are alone. `-DEXAMPLE_LINK=2` (the cable), 3 (the USB
+cartridge) or 4 (the serial port) chooses its link.
 
 ## Limits
 
-- `np_connect` and `np_step` wait inside your game loop. `np_connect` calls your waiting screen once a field, but not
-  while the modem starts (a second or more) or dials (up to 40 s on a real line). `np_step` waits as long as another console
-  lags, and ends the game after 30 s without news.
-- 2 to 4 players. No joining a game that has started, no reconnection, no rollback.
-- Tested in Mednafen with the [NetLink cartridge](../mednafen/), with Jo Engine (this example) and SGL (Sonic Z-Treme
-  carries the same code). Not yet tried on a real NetLink, nor with SRL or Yaul.
+- `np_step` waits inside your game loop while another console lags (`np_waiting` lets you draw meanwhile).
+- 2 to 16 players (4 by default). No joining a game that has started, no reconnection, no rollback.
+- Tested in Mednafen with [this kit's patch](../mednafen/) (the NetLink, the USB cartridge, the rear serial port and the
+  link cable), with Jo Engine (this example) and SGL (Sonic Z-Treme carries an earlier version of this code), and on a PC
+  with `pc/`. Not yet tried on a console: no NetLink, no cartridge, no cable. Nor with SRL or Yaul (their clock line is
+  written from their headers).
+- `AT&K3` asks the modem for RTS/CTS flow control, but the driver does not wait for CTS: a game sends a few hundred
+  bytes a second, far below any line the modem connects at. What the real NetLink does with RTS is not verified.

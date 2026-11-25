@@ -53,6 +53,13 @@ class RelayProc:
     def log(self):
         return "\n".join(self.lines)
 
+    def count(self, text, at_least, timeout=2.0):
+        """Log lines holding text, once there are at_least of them or after timeout: the log comes in by a thread."""
+        end = time.time() + timeout
+        while sum(text in l for l in self.lines) < at_least and time.time() < end:
+            time.sleep(0.02)
+        return sum(text in l for l in self.lines)
+
     def stop(self):
         if self.p.poll() is None:
             self.p.terminate()
@@ -68,8 +75,14 @@ class RelayProc:
 class Console:
     """A fake console. `seen` lists every frame received, then ("CLOSED", b"") when the relay closed the connection."""
 
-    def __init__(self, port, hello=None, secret=None, raw=b""):
-        self.s = socket.create_connection((HOST, port), timeout=5)
+    def __init__(self, port, hello=None, secret=None, raw=b"", host=HOST, rcvbuf=0):
+        if rcvbuf:                                                        # a small buffer fills fast (a console that stops reading)
+            self.s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            self.s.settimeout(5)
+            self.s.connect((host, port))
+        else:
+            self.s = socket.create_connection((host, port), timeout=5)
         self.buf, self.seen, self.accepted = b"", [], None
         if raw:
             self.s.sendall(raw)
@@ -218,7 +231,7 @@ class Protocol1(Base):
         self.assertTrue(b.until(lambda c: c.has("I", b"\x00ok")))
         self.assertTrue(b.has("I", b"\x00" + b"y" * 254))
         self.assertFalse(any(k == "I" and c[1:2] == b"x" for k, c in b.seen))
-        self.assertEqual(sum("254 at most" in l for l in r.lines), 1)    # one log line per game
+        self.assertEqual(r.count("254 at most", 1), 1)                   # one log line per game
         self.assertIsNone(r.p.poll())
         c = self.con(r, v1())
         self.assertTrue(c.until(lambda x: x.has("W")))
@@ -303,7 +316,7 @@ class Hello(Base):
             c = self.con(r, h)
             self.assertTrue(c.until(lambda x: x.closed()), h)
             self.assertFalse(c.has("W"))
-        self.assertEqual(sum("bad hello" in l for l in r.lines), 4)
+        self.assertEqual(r.count("bad hello", 4), 4)
         self.assertTrue(self.con(r, v1()).until(lambda x: x.has("W")))
 
     def test_no_hello_within_2s_closes(self):
@@ -446,7 +459,7 @@ class Limits(Base):
         self.not_started(a, b, t=0.3)
         for _ in range(4):
             self.assertTrue(self.con(r).until(lambda x: x.closed()))
-        self.assertEqual(sum("refused" in l for l in r.lines), 1)        # one log line per 10 s
+        self.assertEqual(r.count("refused", 1), 1)                       # one log line per 10 s
         a.close()
         time.sleep(0.4)
         self.assertTrue(self.con(r, v1()).until(lambda x: x.has("W")))
@@ -487,6 +500,61 @@ class Limits(Base):
         self.assertIsNone(r.p.poll())
 
 
+class Slow(Base):
+    def test_a_console_that_stops_reading_never_stalls_other_games(self):
+        r = self.relay("--per-ip", "0", "--pending-per-ip", "0")
+        a1, a2 = self.cons(r, v2(gid=b"A"), v2(gid=b"A"))
+        b1 = self.con(r, v2(gid=b"B"))
+        b2 = self.con(r, v2(gid=b"B"), rcvbuf=4096)                       # it will never read
+        self.started(a1, a2)
+        self.assertTrue(b1.until(lambda c: c.has("G")))
+        stop = threading.Event()
+
+        def flood():                                                      # b1 sends much more than b2 reads
+            try:
+                while not stop.is_set():
+                    b1.s.sendall(bytes([ord("I"), 254]) + b"z" * 254)
+            except OSError:
+                pass
+        t = threading.Thread(target=flood, daemon=True)
+        t.start()
+        worst = 0.0
+        try:
+            for i in range(30):                                           # meanwhile, the round trip in game A
+                t0 = time.time()
+                a1.send("I", bytes([i]))
+                self.assertTrue(a2.until(lambda c: c.has("I", bytes([0, i])), 3))
+                worst = max(worst, time.time() - t0)
+                time.sleep(0.05)
+            self.assertTrue(b1.until(lambda c: c.has("Q", bytes([1])), 6), "b2 never dropped")
+        finally:
+            stop.set()
+            t.join(5)
+        self.assertLess(worst, 0.3, "game A waited for game B's slow console")
+        self.assertIn("does not read", r.log())
+
+    def test_frames_of_a_console_that_leaves_come_before_its_q(self):
+        r = self.relay()
+        a, b = self.cons(r, v2(), v2())
+        self.started(a, b)
+        for i in range(50):
+            a.send("I", bytes([i]))
+        a.close()
+        self.assertTrue(b.until(lambda c: c.has("Q")))
+        got = [c for k, c in b.seen if k in ("I", "Q")]
+        self.assertEqual(got, [bytes([0, i]) for i in range(50)] + [bytes([0])])   # every frame, then the 'Q'
+
+    def test_keepalive_on_every_console(self):
+        sys.path.insert(0, HERE)
+        import relay
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            relay.keepalive(s)
+            self.assertNotEqual(s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
+        finally:
+            s.close()
+
+
 class Startup(Base):
     def test_second_relay_on_busy_port_exits(self):
         r = self.relay()
@@ -504,6 +572,35 @@ class Startup(Base):
         out = subprocess.run([sys.executable, RELAY, "--help"], stdout=subprocess.PIPE, timeout=10).stdout.decode()
         self.assertNotIn("--bots-count", out)
         self.assertNotIn("--bots-stay", out)
+
+    def test_default_countdown_10_s(self):
+        r = self.relay()
+        a, b = self.cons(r, v2(mn=2, mx=4), v2(mn=2, mx=4))
+        self.assertTrue(a.until(lambda c: c.last("L") is not None and c.last("L")[4] != 255), a.seen)
+        self.assertIn(a.last("L")[4], (9, 10))                            # a 2-4 game starts with 2 after 10 s
+        self.not_started(a, b, t=0.5)
+
+    def test_ipv6(self):
+        if not socket.has_ipv6:
+            self.skipTest("no IPv6")
+        try:
+            socket.create_server(("::1", 0), family=socket.AF_INET6).close()
+        except OSError:
+            self.skipTest("no IPv6 loopback")
+        r = self.relay("--host", "::1")
+        c = self.con(r, v2(), host="::1")
+        self.assertTrue(c.until(lambda x: x.has("W")))
+        self.assertIn("[::1]:", r.log())
+
+    def test_hide_addresses(self):
+        r = self.relay("--hide-addresses")
+        a, b = self.cons(r, v2(), v2())
+        self.started(a, b)
+        a.close()
+        self.assertTrue(b.until(lambda c: c.has("Q")))
+        self.assertGreater(r.count("#", 1), 0, r.log())
+        lines = [l for l in r.lines if "listening" not in l]
+        self.assertFalse(any(HOST in l for l in lines), r.log())
 
     def test_16_players(self):
         r = self.relay("--players", "16", "--per-ip", "0", "--pending-per-ip", "0")

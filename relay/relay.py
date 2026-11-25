@@ -5,9 +5,11 @@
 
 Each console (a Saturn through a DreamPi or a PC bridge, or Mednafen with the NetLink-modem cartridge) keeps one TCP
 connection. The relay gathers consoles of the same game in a hall, starts games, and inside a game forwards every frame of a
-console to the others. It has no clock and no game state. Wire format: PROTOCOL.md. Usage: README.md.
+console to the others. It has no clock and no game state. Sockets never block: a console that stops reading only hurts
+its own game. Wire format: PROTOCOL.md. Usage: README.md.
 """
 import argparse
+import hashlib
 import hmac
 import math
 import os
@@ -19,8 +21,12 @@ import time
 HELLO_WINDOW = 2.0      # seconds a console has to say hello ('B')
 AUTH_WINDOW = 5.0       # seconds a connection has to authenticate, when the relay has a secret
 MAX_AUTH_WAITING = 16   # connections authenticating at once
-SEND_TIMEOUT = 2.0      # a console that stops reading is dropped
+SEND_TIMEOUT = 2.0      # a console whose queue has not moved for this long is dropped
+OUT_MAX = 64 * 1024     # bytes queued for one console at most (a game sends a few hundred a second)
+KEEPALIVE = (60, 10, 3) # TCP keepalive: idle seconds, seconds between probes, probes: a vanished line goes in ~90 s
 QUIET_LOG = 10.0        # seconds between two refusal log lines
+PROGRESS_LOG = 60.0     # seconds between two progress lines of a game
+HIDE_KEY = None         # --hide-addresses: the key of the hash logged instead of an address (new at each run)
 
 
 def frame(t, payload):
@@ -31,8 +37,31 @@ def log(msg):
     print("relay: " + msg, flush=True)
 
 
+def plain_ip(ip):
+    """An IPv4 client of a dual-stack socket arrives as ::ffff:a.b.c.d."""
+    return ip[7:] if ip.startswith("::ffff:") and "." in ip else ip
+
+
 def addr_str(a):
-    return "%s:%d" % (a[0], a[1])
+    ip = plain_ip(a[0])
+    if HIDE_KEY:
+        return "#" + hmac.new(HIDE_KEY, ip.encode(), hashlib.sha256).hexdigest()[:8]
+    return ("[%s]:%d" if ":" in ip else "%s:%d") % (ip, a[1])
+
+
+def keepalive(c):
+    """So that a console whose line vanished (no FIN: power cut, NAT timeout) does not stay in a hall for hours."""
+    idle, every, count = KEEPALIVE
+    try:
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS"):                           # Windows
+            c.ioctl(socket.SIO_KEEPALIVE_VALS, (1, idle * 1000, every * 1000))
+            return
+        for name, v in (("TCP_KEEPIDLE", idle), ("TCP_KEEPALIVE", idle), ("TCP_KEEPINTVL", every), ("TCP_KEEPCNT", count)):
+            if hasattr(socket, name):                                         # TCP_KEEPALIVE: macOS's name for the idle time
+                c.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), v)
+    except OSError:
+        pass
 
 
 def printable(raw):
@@ -59,6 +88,8 @@ class Relay:
         self.where = {}         # socket -> group key of its hall
         self.games = {}         # socket -> its game
         self.inbuf = {}         # socket -> bytes not yet cut into frames
+        self.out = {}           # socket -> bytes queued for it: sockets never block, nobody waits for a slow reader
+        self.moved = {}         # socket -> when its queue last moved (or started)
         self.ip = {}            # socket -> IP address
         self.quiet = [0, -1e9]  # refusals not logged, time of the last one logged
         self.seq = self.ngames = 0
@@ -92,16 +123,33 @@ class Relay:
 
     # ---- consoles ----------------------------------------------------------------------------------------------------------
 
-    @staticmethod
-    def send(s, data):
-        try:
-            s.sendall(data)
-            return True
-        except OSError:                 # closed, or not reading (SEND_TIMEOUT)
+    def send(self, s, data):
+        """Queues data for s and sends what its socket takes now. False: drop s (closed, or OUT_MAX behind)."""
+        q = self.out.get(s)
+        if q is None:
             return False
+        if not q:
+            self.moved[s] = time.monotonic()
+        q += data
+        if len(q) > OUT_MAX:
+            log("%s does not read, dropped (%d bytes waiting)" % (addr_str(self.addr(s)), len(q)))
+            return False
+        return self.flush(s)
+
+    def flush(self, s):
+        q = self.out[s]
+        try:
+            while q:
+                del q[:s.send(q)]
+                self.moved[s] = time.monotonic()
+        except (BlockingIOError, InterruptedError):
+            pass                        # its socket buffer is full: select() tells when to go on
+        except OSError:
+            return False
+        return True
 
     def close(self, s):
-        for d in (self.pending, self.new, self.inbuf, self.ip):
+        for d in (self.pending, self.new, self.inbuf, self.out, self.moved, self.ip):
             d.pop(s, None)
         try:
             s.close()
@@ -137,7 +185,8 @@ class Relay:
             return "%d connections to the relay" % len(self.ip)
         if a.per_ip and sum(1 for x in self.ip.values() if x == ip) >= a.per_ip:
             return "%d connections from this address" % a.per_ip
-        unconfirmed = sum(1 for v in self.pending.values() if v[2][0] == ip) + sum(1 for v in self.new.values() if v[1][0] == ip)
+        unconfirmed = sum(1 for v in self.pending.values() if plain_ip(v[2][0]) == ip) + \
+            sum(1 for v in self.new.values() if plain_ip(v[1][0]) == ip)
         if a.pending_per_ip and unconfirmed >= a.pending_per_ip:
             return "%d unconfirmed connections from this address" % unconfirmed
         if len(self.pending) >= MAX_AUTH_WAITING:
@@ -149,7 +198,7 @@ class Relay:
             c, addr = srv.accept()
         except OSError:
             return
-        why = self.refusal(addr[0])
+        why = self.refusal(plain_ip(addr[0]))
         if why:
             now = time.monotonic()
             if now - self.quiet[1] >= QUIET_LOG:
@@ -160,9 +209,11 @@ class Relay:
                 self.quiet[0] += 1
             c.close()
             return
+        c.setblocking(False)
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        c.settimeout(SEND_TIMEOUT)
-        self.ip[c] = addr[0]
+        keepalive(c)
+        self.ip[c] = plain_ip(addr[0])
+        self.out[c] = bytearray()
         if self.secret:
             self.pending[c] = [time.monotonic(), b"", addr]
         else:
@@ -228,10 +279,11 @@ class Relay:
     def start(self, key, h):
         players = self.take(h)
         self.ngames += 1
-        g = {"n": self.ngames, "key": key, "c": {}, "bot": {}, "t": time.monotonic(), "frames": 0, "oversize": False,
-             "closing": False}
+        g = {"n": self.ngames, "key": key, "c": {}, "bot": {}, "addr": {}, "t": time.monotonic(), "frames": 0,
+             "oversize": False, "closing": False}
+        g["told"] = g["t"]
         for k, (s, m) in enumerate(players):
-            g["c"][s], g["bot"][s] = k, m["bot"]
+            g["c"][s], g["bot"][s], g["addr"][s] = k, m["bot"], m["addr"]
             self.games[s] = g
             del h["m"][s]
             del self.where[s]
@@ -263,8 +315,10 @@ class Relay:
                 if c is not s and not self.send(c, out):
                     self.drop(c)
             g["frames"] += 1
-            if g["frames"] % 2000 == 0:
-                log("game %d, %d frames, %.0f s" % (g["n"], g["frames"], time.monotonic() - g["t"]))
+            now = time.monotonic()
+            if now - g["told"] >= PROGRESS_LOG:
+                g["told"] = now
+                log("game %d, %d frames, %.0f s" % (g["n"], g["frames"], now - g["t"]))
 
     def hall_info(self, key, h, now):
         """'L' [humans][bots][games playing][consoles playing][seconds to start, 255: none] to its hall, when it changes."""
@@ -282,7 +336,23 @@ class Relay:
 
     # ---- main loop ---------------------------------------------------------------------------------------------------------
 
+    def addr(self, s):
+        """The address a console connected from, wherever it is."""
+        if s in self.pending:
+            return self.pending[s][2]
+        if s in self.new:
+            return self.new[s][1]
+        if s in self.where:
+            return self.halls[self.where[s]]["m"][s]["addr"]
+        if s in self.games:
+            return self.games[s]["addr"][s]
+        return (self.ip.get(s, "?"), 0)
+
     def tick(self, now):
+        for s in [s for s, q in self.out.items() if q and now - self.moved[s] > SEND_TIMEOUT]:
+            if s in self.out:           # not dropped by an earlier one
+                log("%s does not read, dropped (%d bytes waiting)" % (addr_str(self.addr(s)), len(self.out[s])))
+                self.drop(s)
         for s in [s for s, v in self.pending.items() if now - v[0] > AUTH_WINDOW]:
             log("%s no AUTH within %g s, closed" % (addr_str(self.pending[s][2]), AUTH_WINDOW))
             self.close(s)
@@ -301,7 +371,11 @@ class Relay:
         while True:
             self.tick(time.monotonic())
             socks = [srv] + list(self.pending) + list(self.new) + list(self.where) + list(self.games)
-            for s in select.select(socks, [], [], 0.5)[0]:
+            readable, writable, _ = select.select(socks, [s for s, q in self.out.items() if q], [], 0.5)
+            for s in writable:
+                if s in self.out and not self.flush(s):
+                    self.drop(s)
+            for s in readable:
                 if s is srv:
                     self.accept(srv)
                     continue
@@ -309,6 +383,8 @@ class Relay:
                     continue                    # closed earlier in this round
                 try:
                     d = s.recv(4096)
+                except (BlockingIOError, InterruptedError):
+                    continue
                 except OSError:
                     d = b""
                 if not d:
@@ -324,26 +400,38 @@ class Relay:
                 # a console in a hall: what it sends is ignored
 
 
+def where(host, port):
+    return ("[%s]:%d" if ":" in host else "%s:%d") % (host, port)
+
+
 def listen(host, port):
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    """IPv4, or IPv6 when host holds a ':' ("::" takes IPv4 clients too where the system allows it)."""
+    v6 = ":" in host
+    srv = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_STREAM)
     if os.name == "nt":                         # on Windows SO_REUSEADDR would let two relays share the port
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     else:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if v6 and host == "::":
+        try:
+            srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except (OSError, AttributeError):
+            pass
     try:
         srv.bind((host, port))
     except OSError as e:
-        sys.exit("relay: cannot listen on %s:%d (%s)" % (host, port, e))
+        sys.exit("relay: cannot listen on %s (%s)" % (where(host, port), e))
     srv.listen(16)
+    srv.setblocking(False)
     return srv
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Saturn online relay: a game-agnostic TCP relay for NetLink games.")
-    ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: every interface)")
+    ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: every IPv4 interface; ::, IPv6 too)")
     ap.add_argument("--port", type=int, default=4822)
     ap.add_argument("--players", type=int, default=2, help="seats of a protocol 1 game, 2..16 (protocol 2 games declare theirs)")
-    ap.add_argument("--start", type=float, default=0.0,
+    ap.add_argument("--start", type=float, default=10.0,
                     help="seconds without a new human after which a hall with enough players starts (0: only when full)")
     ap.add_argument("--bots-per-game", type=int, default=1, help="bots in one game at most (0: no limit)")
     ap.add_argument("--max", type=int, default=200, help="connections at most (0: no limit)")
@@ -351,6 +439,8 @@ def main(argv=None):
     ap.add_argument("--pending-per-ip", type=int, default=4,
                     help="connections from one IP address not yet authenticated or greeted, at most (0: no limit)")
     ap.add_argument("--secret", default="", help="AUTH secret; prefer the environment variable RELAY_SECRET")
+    ap.add_argument("--hide-addresses", action="store_true",
+                    help="log a short hash instead of each console's address, the same for one address during a run")
     a = ap.parse_args(argv)
     if not 2 <= a.players <= 16:
         sys.exit("relay: --players must be 2..16")
@@ -359,9 +449,12 @@ def main(argv=None):
     secret = (a.secret or os.environ.get("RELAY_SECRET", "")).encode("utf-8")
     if len(secret) > 255:
         sys.exit("relay: the secret is 255 bytes at most")
+    global HIDE_KEY
+    if a.hide_addresses:
+        HIDE_KEY = os.urandom(16)
     srv = listen(a.host, a.port)
-    log("listening on %s:%d, protocol 1 games of %d, start %s, %s" % (
-        a.host, a.port, a.players, "after %g s" % a.start if a.start else "when full", "secret required" if secret else "no secret"))
+    log("listening on %s, protocol 1 games of %d, start %s, %s" % (
+        where(a.host, a.port), a.players, "after %g s" % a.start if a.start else "when full", "secret required" if secret else "no secret"))
     try:
         Relay(a, secret).serve(srv)
     except KeyboardInterrupt:

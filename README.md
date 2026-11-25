@@ -1,6 +1,7 @@
 # saturn-online
 
-Online play for your Sega Saturn homebrew, through the NetLink modem: on real consoles and in an emulator.
+Online play for your Sega Saturn homebrew, through the NetLink modem, antime's USB dev cartridge or the rear serial port,
+and two-player games on the link cable: on real consoles and in an emulator.
 
 ## How it works
 
@@ -10,21 +11,27 @@ Internet to a **relay**. The relay puts the consoles of a game together and pass
 runs the whole game and only the players' pads travel: this is **lockstep**, how Doom played over modems.
 
 ```
-  Saturn + NetLink ── phone line ── DreamPi or PC bridge ── Internet ──┐
-                                                                      relay
-  Mednafen + NetLink cartridge ───────────── TCP ─────────────────────┘
+  Saturn + NetLink ── phone line ── DreamPi or PC with a modem ── Internet ──┐
+  Saturn + USB cartridge, or serial port ── PC bridge ── Internet ───────────┤
+                                                                            relay
+  Mednafen with this kit's patch ─────────────── TCP ────────────────────────┘
+
+  Saturn ── link cable ── Saturn          (two players, no relay)
 ```
 
-In an emulator there is no phone line: [Mednafen's NetLink cartridge](mednafen/) turns the call into a TCP connection
-to the relay.
+A Saturn without a modem reaches the relay through a small program on a PC, the [bridge](bridge/): by antime's USB dev
+cartridge, or by its rear serial port and a USB serial adapter. Two Saturns on the link cable play together without
+anything else. In an emulator there is no phone line: [this kit's patch to Mednafen](mednafen/) turns each link into a
+TCP connection.
 
 ## What is here
 
 | Folder | What | Licence |
 |---|---|---|
-| [saturn/](saturn/) | **The console side**: the NetLink driver and the lockstep, plain C for any SDK, and an example game | MIT |
+| [saturn/](saturn/) | **The console side**: the lockstep and the links (NetLink, USB cartridge, serial port, link cable), plain C for any SDK, an example game, and a PC version to test without a Saturn | MIT |
 | [relay/](relay/) | The relay: one Python file, no dependencies | MIT |
-| [mednafen/](mednafen/) | The NetLink cartridge for Mednafen 1.32.1 | GPL-2.0-or-later |
+| [bridge/](bridge/) | The PC bridge, for the USB cartridge and the serial port: one Python file | MIT |
+| [mednafen/](mednafen/) | Mednafen 1.32.1's NetLink, USB cartridge and serial port, each bridged to TCP | GPL-2.0-or-later |
 | [PROTOCOL.md](PROTOCOL.md) | The relay's messages, to write a console side of your own | |
 
 ## Try it in five minutes, in an emulator
@@ -34,7 +41,7 @@ the Saturn BIOS, and a disc: [the example](saturn/README.md#the-example) or your
 
 1. Start the relay. It answers `relay: listening on 127.0.0.1:4822`.
 
-       python3 relay/relay.py
+       python3 relay/relay.py              # Windows, with Python from python.org: py relay/relay.py
 
 2. Start two consoles. Each needs its own Mednafen folder, with the BIOS in its `firmware` folder (`mpr-17933.bin` for a
    US or European console).
@@ -63,7 +70,18 @@ You need a NetLink (the Japanese modem runs at 14400 baud, the driver takes both
 - or a **PC with a USB voice modem** and a phone line simulator, running the same tunnel, or a bridge such as the one of
   [DisasteroidsNetlink](https://github.com/likeagfeld/DisasteroidsNetlink) (`tools/netlink_bridge`).
 
-This kit has not been tried on a real console yet.
+Without a NetLink:
+
+- **antime's USB dev cartridge** and a PC running the [bridge](bridge/), which joins the relay;
+- **the rear serial port**, a USB serial adapter that takes any rate (a CP2102N) and the bridge;
+- **the link cable** between two Saturns, for two players, with nothing else.
+
+This kit has not been tried on a real console yet: no NetLink, no cartridge, no cable.
+
+## Without a Saturn or an emulator
+
+[saturn/pc](saturn/pc/) is the console side on a PC: the same lockstep over a TCP socket. It tests the kit and the relay
+together (`python3 saturn/pc/run_tests.py`), and a game whose logic compiles on a PC can play against the relay with it.
 
 ## Run a relay for other players
 
@@ -80,6 +98,11 @@ On a LAN, on the Internet, with a secret, as a Linux service: [relay/README.md](
 | Input delay | An input read now is played a few steps later, so it has time to cross the line |
 | Desync | Two consoles' games have drifted apart. Checksums exchanged during the game detect it |
 | DreamPi | A Raspberry Pi that answers a console's modem call and connects it to the Internet |
+
+## Licence and versions
+
+MIT ([LICENSE](LICENSE)), except [mednafen/](mednafen/): GPL-2.0-or-later, as Mednafen. What changed between versions:
+[CHANGELOG.md](CHANGELOG.md); the console side gives its own as `NP_VERSION`.
 
 ## Games
 

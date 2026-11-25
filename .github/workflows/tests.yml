@@ -1,0 +1,49 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  relay:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, python: "3.8" }
+          - { os: ubuntu-latest, python: "3.12" }
+          - { os: windows-latest, python: "3.12" }
+          - { os: macos-latest, python: "3.12" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python relay/test_relay.py
+      - run: python bridge/test_bridge.py
+
+  kit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The console side as C89, C99 and C++20 (a 32-bit host stands for the SH-2)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q gcc-multilib g++-multilib
+          for f in saturn/netlink.c saturn/netplay.c saturn/nlpipe.c saturn/nlserial.c saturn/nlusb.c; do
+            gcc -m32 -std=c89 -pedantic -Wall -Wextra -Werror -c $f -o /dev/null
+            gcc -m32 -std=c99 -Wall -Wextra -Werror -c $f -o /dev/null
+            g++ -m32 -x c++ -std=c++20 -Wall -Wextra -Werror -c $f -o /dev/null
+          done
+          gcc -m32 -std=c99 -Wall -Wextra -Werror -DNP_MAXP=8 -DNP_DELAY_MAX=15 -DNP_REC_BYTES=16 -c saturn/netplay.c -o /dev/null
+      - name: netplay.c against the relay, on a PC (saturn/pc)
+        run: python saturn/pc/run_tests.py

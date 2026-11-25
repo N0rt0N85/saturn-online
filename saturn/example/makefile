@@ -15,7 +15,7 @@ JO_GLOBAL_MEMORY_SIZE_FOR_MALLOC = 262144
 JO_DEBUG = 0
 JO_COMPILE_USING_SGL = 1
 
-SRCS = main.c ../netlink.c ../netplay.c
+SRCS = main.c ../netlink.c ../netplay.c ../nlpipe.c ../nlserial.c ../nlusb.c
 CCFLAGS += $(EXAMPLE_DEFS)
 JO_ENGINE_SRC_DIR = $(JOENGINE)/jo_engine
 COMPILER_DIR = $(JOENGINE)/Compiler

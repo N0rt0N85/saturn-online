@@ -1,0 +1,30 @@
+name: mednafen
+
+on:
+  push:
+    paths: ["mednafen/**"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: sudo apt-get update -q && sudo apt-get install -y -q libsdl2-dev libflac-dev libsndfile1-dev zlib1g-dev libzstd-dev pkg-config
+      - name: Mednafen 1.32.1, patched
+        run: |
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          curl -fsSL -o m.tar.xz https://mednafen.github.io/releases/files/mednafen-1.32.1.tar.xz
+          echo "de7eb94ab66212ae7758376524368a8ab208234b33796625ca630547dbc83832  m.tar.xz" | sha256sum -c
+          tar -xJf m.tar.xz
+          python3 "$GITHUB_WORKSPACE/mednafen/apply_patch.py" mednafen
+          if python3 "$GITHUB_WORKSPACE/mednafen/apply_patch.py" mednafen; then echo "a second pass must be refused"; exit 1; fi
+      - name: Build, the Saturn only
+        run: |
+          cd "$RUNNER_TEMP/src/mednafen"
+          ./configure --enable-ss --disable-apple2 --disable-gb --disable-gba --disable-lynx --disable-md --disable-nes \
+            --disable-ngp --disable-pce --disable-pcfx --disable-psx --disable-sasplay --disable-sms --disable-snes \
+            --disable-ssfplay --disable-vb --disable-wswan --disable-nls
+          make -j4
+          test -x src/mednafen

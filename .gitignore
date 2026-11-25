@@ -3,3 +3,5 @@ __pycache__/
 *.o
 saturn/example/game.*
 saturn/example/cd/0.bin
+saturn/pc/build/
+bridge/test_bridge.out
