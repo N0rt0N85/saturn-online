@@ -328,7 +328,7 @@ class Hello(Base):
         self.assertTrue(d.until(lambda x: x.closed(), 2))
         self.assertTrue(1.8 <= time.time() - t0 <= 3.5)
         self.assertFalse(c.has("W"))                                      # no 'W' before the hello
-        self.assertIn("no hello within 2 s, closed", r.log())
+        self.assertTrue(r.count("no hello within 2 s, closed", 1), r.log())
 
     def test_first_w_answers_the_hello(self):
         r = self.relay()
@@ -378,7 +378,7 @@ class Bots(Base):
         h1.close()
         for b in (b0, b1):
             self.assertTrue(b.until(lambda c: c.closed()))
-        self.assertIn("no human left", r.log())
+        self.assertTrue(r.count("no human left", 1), r.log())
 
     def test_v2_bot_flag(self):
         r = self.relay("--start", "1", "--per-ip", "0")
@@ -448,7 +448,7 @@ class Auth(Base):
         self.assertTrue(silent.until(lambda c: c.closed(), 8))
         self.assertTrue(4.0 <= time.time() - t0 <= 7.5)
         for text in ("wrong secret", "no AUTH)", "no AUTH within 5 s"):
-            self.assertIn(text, r.log())
+            self.assertTrue(r.count(text, 1), r.log())
         self.assertFalse(any(c.has("W") for c in (bad, junk, silent)))
 
 
@@ -531,7 +531,7 @@ class Slow(Base):
             stop.set()
             t.join(5)
         self.assertLess(worst, 0.3, "game A waited for game B's slow console")
-        self.assertIn("does not read", r.log())
+        self.assertTrue(r.count("does not read", 1), r.log())
 
     def test_frames_of_a_console_that_leaves_come_before_its_q(self):
         r = self.relay()
@@ -590,7 +590,7 @@ class Startup(Base):
         r = self.relay("--host", "::1")
         c = self.con(r, v2(), host="::1")
         self.assertTrue(c.until(lambda x: x.has("W")))
-        self.assertIn("[::1]:", r.log())
+        self.assertTrue(r.count("[::1]:", 1), r.log())
 
     def test_hide_addresses(self):
         r = self.relay("--hide-addresses")

@@ -130,10 +130,12 @@ class UsbCart:
     out, 0x81 in, where every packet of up to 64 bytes starts with 2 status bytes. One packet a transfer both ways, so a
     timeout never cuts one: an OUT packet the chip has no room for (its buffer full: the Saturn is not reading) is
     refused whole and sent again. One transfer at a time (a lock): the chip answers an IN within its latency timer, even
-    with nothing to say. (XL2's ztlink_pc.py drives it the same way.)"""
+    with nothing to say. A packet waiting to go out goes before the next IN: Python's locks are not fair, and the reading
+    loop, which takes the lock again as soon as it lets it go, kept the writer out (bytes to the Saturn trickled).
+    (XL2's ztlink_pc.py drives it the same way.)"""
 
     def __init__(self, usb, dev):
-        self.usb, self.dev, self.lock = usb, dev, threading.Lock()
+        self.usb, self.dev, self.lock, self.waiting = usb, dev, threading.Lock(), False
         self.name = "the USB cartridge (libusb)"
         try:
             if dev.is_kernel_driver_active(0):
@@ -154,6 +156,8 @@ class UsbCart:
             or getattr(e, "errno", None) in (110, 116, 10060)
 
     def read(self):
+        while self.waiting:                     # a packet waits for the lock: it goes first
+            time.sleep(0.0005)
         with self.lock:
             try:
                 p = bytes(self.dev.read(0x81, 64, timeout=50))
@@ -166,14 +170,16 @@ class UsbCart:
     def write(self, d):
         i = 0
         while i < len(d):
+            self.waiting = True
             with self.lock:
+                self.waiting = False
                 try:
                     i += self.dev.write(0x02, d[i:i + 64], timeout=20)
                     continue
                 except self.usb.core.USBError as e:
                     if not self.timeout(e):
                         raise Lost(e)
-            time.sleep(0.002)
+            time.sleep(0.002)                   # the chip is full: reads go on meanwhile
 
     def close(self):
         try:

@@ -48,6 +48,9 @@ typedef int nlSock;
 #define nlCloseSock close
 #define nlPid() ((unsigned long)getpid())
 static int nlAgain(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+#ifndef INADDR_LOOPBACK
+#define INADDR_LOOPBACK 0x7f000001      /* macOS hides it under _POSIX_C_SOURCE */
+#endif
 #endif
 
 volatile unsigned long nl_fields;
