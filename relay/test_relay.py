@@ -435,6 +435,16 @@ class Protocol3(Base):
         self.assertTrue(p0.until(lambda c: len([1 for k, _ in c.seen if k == "J"]) == 3))
         self.assertEqual(p0.last("J"), bytes([2, 0, 0x11]) + b"b")          # from step 2 on, without it
 
+    def test_consoles_leaving_together_end_the_game_once(self):
+        r = self.relay("--per-ip", "0")
+        cs = self.cons(r, *[v3(delay=2, mn=4, mx=4)] * 4)
+        self.started(*cs)
+        for c in cs:
+            c.close()
+        self.assertEqual(r.count("game 1 over", 1), 1, r.log())
+        time.sleep(0.5)
+        self.assertEqual(r.count("game 1 over", 2, timeout=0.1), 1, r.log())   # once, not once per console
+
     def test_large_records_take_several_frames(self):
         r = self.relay()
         p0, p1, p2 = self.game_of_3(r)

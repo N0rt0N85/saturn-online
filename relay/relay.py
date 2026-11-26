@@ -207,12 +207,14 @@ class Relay:
             last = g["last"].get(k)                 # protocol 3: its last step, as its records may still wait for others
             q = frame("Q", [k] + ([last & 255, last >> 8] if last is not None else []) if g["v3"] else [k])
             for c in list(g["c"]):
-                if not self.send(c, q):
+                if c in g["c"] and not self.send(c, q):     # not dropped by a nested drop meanwhile
                     self.drop(c)
             if g["v3"] and g["c"]:
                 self.deliver(g)                     # steps that waited only for it
             if not g["c"]:
-                log("game %d over" % g["n"])
+                if not g["over"]:                   # consoles leaving together: the nested drops get here too
+                    g["over"] = True
+                    log("game %d over" % g["n"])
             elif not g["closing"] and all(g["bot"][c] for c in g["c"]):
                 g["closing"] = True             # the nested drops below must not do it again
                 log("game %d, no human left: its bots are closed" % g["n"])
@@ -330,7 +332,7 @@ class Relay:
         players = self.take(h)
         self.ngames += 1
         g = {"n": self.ngames, "key": key, "c": {}, "bot": {}, "addr": {}, "t": time.monotonic(), "frames": 0,
-             "oversize": False, "closing": False, "v3": players[0][1]["v3"] is not None,
+             "oversize": False, "closing": False, "over": False, "v3": players[0][1]["v3"] is not None,
              "pend": {}, "next": {}, "last": {}}
         g["told"] = g["t"]
         for k, (s, m) in enumerate(players):
