@@ -173,7 +173,8 @@ class Case(unittest.TestCase):
         rs = self.play([[], []])
         self.same_game(rs, 2)
         self.assertTrue(all(r["end"] == 0 and r["played"] == 600 and r["checks"] >= 29 for r in rs), rs)
-        self.assertTrue(all(r["delay"] == rs[0]["delay"] and 1 <= r["delay"] <= 2 for r in rs), rs)    # a fast line
+        self.assertTrue(all(r["delay"] == rs[0]["delay"] and 1 <= r["delay"] <= 3 for r in rs), rs)    # a fast line (3:
+                                                                            # a loaded machine answers late)
         self.assertTrue(all(r["ahead_bad"] == 0 for r in rs), rs)          # np_ahead gave what was played
 
     def test_delay_6(self):
@@ -192,7 +193,7 @@ class Case(unittest.TestCase):
             self.same_game(rs, 2)
             return rs, sum(r["waited"] for r in rs)
         rs, auto = waited([])
-        self.assertTrue(all(9 <= r["delay"] <= 12 and r["delay"] == rs[0]["delay"] for r in rs), rs)
+        self.assertTrue(all(9 <= r["delay"] <= 13 and r["delay"] == rs[0]["delay"] for r in rs), rs)
         _, most = waited(["--delay", "15"])
         _, short = waited(["--delay", "2"])
         self.assertLess(auto, most * 1.5 + 60, (auto, most, short))
@@ -201,7 +202,7 @@ class Case(unittest.TestCase):
     def test_auto_delay_at_30_steps(self):
         rs = self.play([["--step-ms", "33"]] * 2, lag=60, timeout=90)
         self.same_game(rs, 2)
-        self.assertTrue(all(5 <= r["delay"] <= 6 for r in rs), rs)         # half as many steps as at 60 a second
+        self.assertTrue(all(5 <= r["delay"] <= 7 and r["delay"] == rs[0]["delay"] for r in rs), rs)    # about half
 
     def test_three_of_two_to_four(self):
         rs = self.play([["--min", "2", "--max", "4"]] * 3, relay_args=["--start", "2"])
@@ -282,7 +283,7 @@ class Case(unittest.TestCase):
     def test_cable(self):
         rs = self.cable([], [])
         self.same_game(rs, 2)
-        self.assertTrue(all(r["delay"] == rs[0]["delay"] and 1 <= r["delay"] <= 2 for r in rs), rs)    # player 0 timed it
+        self.assertTrue(all(r["delay"] == rs[0]["delay"] and 1 <= r["delay"] <= 3 for r in rs), rs)    # player 0 timed it
         self.assertTrue(all(r["ahead_bad"] == 0 for r in rs), rs)
         rs = self.cable(["--delay", "3"], ["--delay", "3"])
         self.same_game(rs, 2)

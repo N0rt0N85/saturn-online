@@ -106,11 +106,15 @@ def auto_delay(trips, step_ms, dmax):
 
 def step_frames(s16, chunks):
     """Protocol 3: one step's records for one console, [step lo][step hi] then [sender << 4 | fields][record] each, in as
-    few 'J' frames as 254 bytes allow."""
-    out, per = b"", max(1, 252 // max(1, len(chunks[0]))) if chunks else 1
-    for i in range(0, len(chunks), per):
-        out += frame("J", bytes([s16 & 255, s16 >> 8]) + b"".join(chunks[i:i + per]))
-    return out
+    few 'J' frames as 254 bytes allow, never splitting a record. Records may differ in size (a chunk is 252 bytes at
+    most: an 'I' payload is 254)."""
+    head, out, cur = bytes([s16 & 255, s16 >> 8]), b"", b""
+    for c in chunks:
+        if cur and 2 + len(cur) + len(c) > 254:
+            out += frame("J", head + cur)
+            cur = b""
+        cur += c
+    return out + frame("J", head + cur) if cur else out
 
 
 class Relay:

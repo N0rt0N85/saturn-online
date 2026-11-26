@@ -120,7 +120,10 @@ before), in one frame:
 
     'J' [step lo][step hi], then for each other player, by number: [number << 4 | fields][record]
 
-`fields` is cut to 1..15. When they do not fit in 254 bytes, more `J` of the same step follow. Steps start at 0 and follow
+`fields` is cut to 1..15. The relay does not know a record's length: it copies what follows `fields` in the `I`. Records
+of one size (`netplay.c`'s `NP_REC_BYTES`) are cut by that size; a game whose records vary in size must tell each one's
+length from its own first bytes. When they do not fit in 254 bytes, more `J` of the same step follow (a `J` never splits
+a record). Steps start at 0 and follow
 each other: the relay hands step `s` to a console after step `s - 1`. Waiting for the last record costs nothing: a console
 cannot play a step before it has all of them. What it saves: a console receives `4 + (C - 1) x (1 + R)` bytes per step
 instead of `(C - 1) x (6 + R)`, for `C` consoles and records of `R` bytes: 19 instead of 30 at four players with 4 bytes.

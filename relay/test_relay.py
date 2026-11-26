@@ -351,14 +351,34 @@ class Protocol3(Base):
         self.assertEqual(relay.auto_delay([0.2, 0.01, 0.15], 33, 31), 7)     # the two slowest: 175 ms, 222 / 33 + 1
         self.assertEqual(relay.auto_delay([0.1, None], 17, 12), 12)          # a console not timed: the largest
 
+    def test_step_frames_fit_records_of_any_size(self):
+        sys.path.insert(0, HERE)
+        import relay
+        chunks = [bytes([k << 4 | 1]) + bytes([k]) * n for k, n in enumerate((12, 20, 200, 251, 3, 17))]
+        out, frames = relay.step_frames(0x1234, chunks), []
+        while out:
+            self.assertEqual(out[0], ord("J"))
+            frames.append(out[2:2 + out[1]])
+            out = out[2 + out[1]:]
+        self.assertTrue(all(f[:2] == b"\x34\x12" and len(f) <= 254 for f in frames), [len(f) for f in frames])
+        self.assertEqual(b"".join(f[2:] for f in frames), b"".join(chunks))   # in order, none split
+        self.assertEqual([len(f) - 2 for f in frames], [13 + 21 + 201, 252, 4 + 18])   # filled as they come
+
     def test_the_relay_chooses_the_delay(self):
         r = self.relay()
         a, b = self.cons(r, v3(), v3())
         self.assertTrue(self.answer([a, b], hold=0.1))
-        # round trips of 100 ms and a little: 100 x 1.25 + 4 = 129 ms, 8 steps of 17 ms (9 with a few ms more)
+        # round trips of 100 ms and what this machine adds: 100 x 1.25 + 4 = 129 ms, 8 steps of 17 ms at least
         self.assertEqual(a.last("G"), b.last("G"))
         self.assertEqual(a.last("G")[0], 2)
-        self.assertTrue(8 <= a.last("G")[1] <= 9, (a.last("G"), r.log()))
+        self.assertTrue(r.count("round trips", 1), r.log())
+        line = [x for x in r.lines if "round trips" in x][0]
+        trips = [int(t) / 1000 for t in line.split("(round trips ")[1].rstrip(" ms)").split(", ")]
+        self.assertTrue(all(t >= 0.1 for t in trips), line)
+        sys.path.insert(0, HERE)
+        import relay
+        want = relay.auto_delay(trips, 17, 15)                               # the log rounds to the ms: one step either way
+        self.assertTrue(8 <= a.last("G")[1] and abs(a.last("G")[1] - want) <= 1, (a.last("G"), line))
         self.assertTrue(r.count("delay %d (round trips" % a.last("G")[1], 1), r.log())
         self.assertTrue(r.count("in [v3 dA 2-2 G3]", 2), r.log())
 
