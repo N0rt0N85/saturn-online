@@ -7,6 +7,7 @@ Each test starts its own relay as a subprocess on 127.0.0.1 and a free port, tal
 Nothing is bound to 0.0.0.0 and nothing leaves the machine.
 """
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -144,6 +145,10 @@ def v1(bot=0, delay=2, nid=b"E1"):
 
 def v2(flags=0, delay=2, mn=2, mx=2, gid=b"G1"):
     return bytes([2, flags, delay, mn, mx]) + gid
+
+
+def v3(flags=0, delay=0, mn=2, mx=2, dmax=15, step=17, gid=b"G3"):
+    return bytes([3, flags, delay, mn, mx, dmax, step]) + gid
 
 
 class Base(unittest.TestCase):
@@ -299,6 +304,125 @@ class Protocol2(Base):
         self.assertTrue(b.until(lambda c: c.has("H")))
         self.assertEqual(b.last("I"), bytes([0, 10, 0, 3]) + rec)
         self.assertEqual(b.last("H"), bytes([0, 10, 0]) + sums)
+
+
+class Protocol3(Base):
+    def answer(self, cs, hold=0.0, timeout=6.0):
+        """The consoles answer each 'P' hold seconds after it came (within a ms or two), until each has its 'G'."""
+        end, due = time.time() + timeout, []
+        for c in cs:
+            c.s.settimeout(0)
+        while time.time() < end and not all(c.has("G") or c.closed() for c in cs):
+            ready, _, _ = select.select([c.s for c in cs], [], [], 0.001)
+            now = time.time()
+            for c in cs:
+                if c.s in ready:
+                    try:
+                        d = c.s.recv(4096)
+                    except OSError:
+                        d = b""
+                    if not d:
+                        c.seen.append(("CLOSED", b""))
+                        continue
+                    c.buf += d
+                    while len(c.buf) >= 2 and len(c.buf) >= 2 + c.buf[1]:
+                        t, x = chr(c.buf[0]), c.buf[2:2 + c.buf[1]]
+                        c.buf = c.buf[2 + c.buf[1]:]
+                        c.seen.append((t, x))
+                        if t == "P":
+                            due.append((now + hold, c, x))
+            for x in [x for x in due if x[0] <= now]:
+                due.remove(x)
+                x[1].send("P", x[2])
+        return all(c.has("G") for c in cs)
+
+    def game_of_3(self, r):
+        """Three consoles in a game, by player number."""
+        cs = self.cons(r, *[v3(delay=2, mn=3, mx=3)] * 3)
+        self.started(*cs)
+        return sorted(cs, key=lambda c: c.last("W")[0])
+
+    def test_delay_rule(self):
+        sys.path.insert(0, HERE)
+        import relay
+        self.assertEqual(relay.auto_delay([0.04, 0.05], 17, 15), 4)          # 45 ms one way x 1.25 + 4 = 60: 3 steps + 1
+        self.assertEqual(relay.auto_delay([0.005, 0.004], 17, 15), 1)
+        self.assertEqual(relay.auto_delay([0.3, 0.25], 17, 15), 15)          # capped by the consoles' largest
+        self.assertEqual(relay.auto_delay([0.2, 0.01, 0.15], 33, 31), 7)     # the two slowest: 175 ms, 222 / 33 + 1
+        self.assertEqual(relay.auto_delay([0.1, None], 17, 12), 12)          # a console not timed: the largest
+
+    def test_the_relay_chooses_the_delay(self):
+        r = self.relay()
+        a, b = self.cons(r, v3(), v3())
+        self.assertTrue(self.answer([a, b], hold=0.1))
+        # round trips of 100 ms and a little: 100 x 1.25 + 4 = 129 ms, 8 steps of 17 ms (9 with a few ms more)
+        self.assertEqual(a.last("G"), b.last("G"))
+        self.assertEqual(a.last("G")[0], 2)
+        self.assertTrue(8 <= a.last("G")[1] <= 9, (a.last("G"), r.log()))
+        self.assertTrue(r.count("delay %d (round trips" % a.last("G")[1], 1), r.log())
+        self.assertTrue(r.count("in [v3 dA 2-2 G3]", 2), r.log())
+
+    def test_consoles_that_do_not_answer_get_the_largest_delay(self):
+        r = self.relay()
+        a, b = self.cons(r, v3(dmax=12), v3(dmax=9))
+        t0 = time.time()
+        self.started(a, b)
+        self.assertGreater(time.time() - t0, 2.5)                            # PING_WAIT after the hellos
+        self.assertEqual(a.last("G"), bytes([2, 9]))                         # the smaller of the two largest
+
+    def test_fixed_delay(self):
+        r = self.relay("--per-ip", "0")
+        a, b = self.cons(r, v3(delay=3), v3(delay=3))
+        self.started(a, b)
+        self.assertEqual((a.last("G"), b.last("G")), (bytes([2, 3]), bytes([2, 3])))
+        self.assertFalse(a.has("P") or b.has("P"))                           # nothing to time
+        c, d, e = self.cons(r, v3(delay=4), v3(), v2(gid=b"G3"))           # other delays and protocols never meet
+        self.not_started(c, d, e, t=1.0)
+
+    def test_records_grouped_by_step(self):
+        r = self.relay()
+        p0, p1, p2 = self.game_of_3(r)
+        p0.send("I", bytes([0, 0, 1]) + b"AAAA")
+        p1.send("I", bytes([0, 0, 2]) + b"BBBB")
+        self.assertTrue(p2.until(lambda c: c.has("J")))                      # it has every other record of step 0
+        self.assertEqual(p2.last("J"), bytes([0, 0, 0x01]) + b"AAAA" + bytes([0x12]) + b"BBBB")
+        p0.pump(0.3)
+        self.assertFalse(p0.has("J") or p0.has("I"))                         # player 2's is missing
+        p2.send("I", bytes([0, 0, 3]) + b"CCCC")
+        self.assertTrue(p0.until(lambda c: c.has("J")) and p1.until(lambda c: c.has("J")))
+        self.assertEqual(p0.last("J"), bytes([0, 0, 0x12]) + b"BBBB" + bytes([0x23]) + b"CCCC")
+        self.assertEqual(p1.last("J"), bytes([0, 0, 0x01]) + b"AAAA" + bytes([0x23]) + b"CCCC")
+        p0.send("H", bytes([0, 0, 1, 2, 3, 4]))                              # other frames go at once, one by one
+        self.assertTrue(p1.until(lambda c: c.has("H")))
+        self.assertEqual(p1.last("H"), bytes([0, 0, 0, 1, 2, 3, 4]))
+
+    def test_quit_carries_the_last_step(self):
+        r = self.relay()
+        p0, p1, p2 = self.game_of_3(r)
+        for c, x in ((p0, b"A"), (p1, b"B"), (p2, b"C")):
+            c.send("I", bytes([0, 0, 1]) + x)
+        p0.send("I", bytes([1, 0, 1]) + b"a")
+        p2.send("I", bytes([1, 0, 1]) + b"c")
+        self.assertTrue(p0.until(lambda c: c.has("J")))
+        p2.close()                                                           # gone after its step 1
+        self.assertTrue(p0.until(lambda c: c.has("Q")))
+        self.assertEqual(p0.last("Q"), bytes([2, 1, 0]))                     # its last step, 1
+        self.assertEqual(len([1 for k, _ in p0.seen if k == "J"]), 1)        # step 1 still waits for player 1
+        p1.send("I", bytes([1, 0, 1]) + b"b")
+        self.assertTrue(p0.until(lambda c: len([1 for k, _ in c.seen if k == "J"]) == 2))
+        self.assertEqual(p0.last("J"), bytes([1, 0, 0x11]) + b"b" + bytes([0x21]) + b"c")   # player 2's record too
+        p1.send("I", bytes([2, 0, 1]) + b"b")
+        self.assertTrue(p0.until(lambda c: len([1 for k, _ in c.seen if k == "J"]) == 3))
+        self.assertEqual(p0.last("J"), bytes([2, 0, 0x11]) + b"b")          # from step 2 on, without it
+
+    def test_large_records_take_several_frames(self):
+        r = self.relay()
+        p0, p1, p2 = self.game_of_3(r)
+        for c, x in ((p0, b"A"), (p1, b"B"), (p2, b"C")):
+            c.send("I", bytes([0, 0, 1]) + x * 200)
+        self.assertTrue(p0.until(lambda c: len([1 for k, _ in c.seen if k == "J"]) == 2))
+        js = [x for k, x in p0.seen if k == "J"]
+        self.assertEqual(js, [bytes([0, 0, 0x11]) + b"B" * 200, bytes([0, 0, 0x21]) + b"C" * 200])
 
 
 class Hello(Base):

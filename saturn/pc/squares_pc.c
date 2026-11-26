@@ -3,11 +3,12 @@
  * square with a scripted pad; at the end it prints one line of JSON: what it played, how it ended, its final checksum.
  *
  *   squares_pc [--steps N] [--min N] [--max N] [--delay D] [--play-on] [--quit P S] [--stall P S] [--give-up F]
- *              [--share V] [--cheat] [--id ID] [--wait MS] [--hello-wait F]
+ *              [--share V] [--cheat] [--id ID] [--wait MS] [--hello-wait F] [--step-ms MS] [--paced F]
  *
  * --quit P S: player P hangs up at step S. --stall P S: player P stops for 3 s at step S. --give-up F: np_waiting quits
  * after F fields of waiting. --share V: player 0 shares V with np_share. --cheat: this console moves faster (a desync).
- * --wait MS: starts that much later. --hello-wait F: np_hello_wait.
+ * --wait MS: starts that much later. --hello-wait F: np_hello_wait. --step-ms MS: np_step_ms. --delay 0 (the default):
+ * the relay chooses. --paced F: one step every F fields, as a game on a Saturn (else as fast as the line goes). Each step it checks that np_ahead gave what is then played ("ahead_bad" counts the steps that differ).
  * With --play-on, a player that left is played by a bot, the same on every console.
  */
 #include "../netlink.h"
@@ -53,7 +54,9 @@ int main(int argc, char **argv)
     int steps = 600, mn = 2, mx = 2, quit_p = -1, quit_s = -1, stall_p = -1, stall_s = -1, cheat = 0, share = 0;
     long share_v = 0;
     const char *id = "SQUARESPC";
-    int x[NP_MAXP], y[NP_MAXP], p, r, i, fields = 1, played = 0;
+    int x[NP_MAXP], y[NP_MAXP], p, r, i, fields = 1, played = 0, ahead_bad = 0, paced = 0;
+    unsigned long tick = 0;
+    unsigned char ahead[64] = {0};      /* what np_ahead(k) said step s + k would play, by step */
     unsigned long sum = 0, h;
     unsigned char shared[4] = {0};
     char present[NP_MAXP + 1];
@@ -73,6 +76,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--id") && i + 1 < argc) id = argv[++i];
         else if (!strcmp(argv[i], "--wait") && i + 1 < argc) sleep_ms(atoi(argv[++i]));
         else if (!strcmp(argv[i], "--hello-wait") && i + 1 < argc) np_hello_wait = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--step-ms") && i + 1 < argc) np_step_ms = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--paced") && i + 1 < argc) paced = atoi(argv[++i]);
         else { fprintf(stderr, "squares_pc: bad option %s\n", argv[i]); return 2; }
     }
     np_waiting = waiting;
@@ -102,10 +107,17 @@ int main(int argc, char **argv)
             break;
         if (np_local == stall_p && np_step_n == stall_s)
             sleep_ms(3000);
+        while (paced && (long)(nl_fields - tick) < 0)
+            sleep_ms(1);                /* as a Saturn's game waits for the V-blank after its last step */
         rec[0] = script(np_local, np_step_n);
         fields = np_step(rec, 1);
         if (!fields)
             break;
+        if (np_step_n > np_game_delay + 1 && ahead[(np_step_n - 1) & 63] != np_rec(np_local)[0])
+            ahead_bad++;
+        for (i = 1; i <= np_game_delay; i++)
+            if (np_step_n + i - 1 > np_game_delay)      /* np_step_n - 1 was played; the first ones repeat step 0's */
+                ahead[(np_step_n - 1 + i) & 63] = np_ahead(i)[0];
         for (p = 0; p < np_players; p++)
         {
             unsigned char b = np_present(p) ? np_rec(p)[0] : script(100 + p, np_step_n);   /* a bot for a player gone */
@@ -124,6 +136,7 @@ int main(int argc, char **argv)
             h = (h ^ (unsigned long)y[p]) * 16777619ul;
         }
         sum = h & 0xfffffffful;
+        tick = nl_fields + (unsigned long)paced;
         if (np_sums_due())
             np_sums(&sum);
         played++;
@@ -133,8 +146,10 @@ int main(int argc, char **argv)
     present[np_players] = 0;
     share_v = (long)shared[0] | ((long)shared[1] << 8) | ((long)shared[2] << 16) | ((long)shared[3] << 24);
     printf("{\"connect\": 1, \"player\": %d, \"players\": %d, \"played\": %d, \"end\": %d, \"desync\": %d, "
-           "\"checks\": %d, \"sum\": \"%08lx\", \"present\": \"%s\", \"share\": %ld, \"lost\": %d}\n",
-           np_local, np_players, played, np_end, np_desync, np_sums_checked, sum, present, share_v, (int)nl_lost);
+           "\"checks\": %d, \"sum\": \"%08lx\", \"present\": \"%s\", \"share\": %ld, \"lost\": %d, "
+           "\"delay\": %d, \"waited\": %lu, \"ahead_bad\": %d}\n",
+           np_local, np_players, played, np_end, np_desync, np_sums_checked, sum, present, share_v, (int)nl_lost,
+           np_game_delay, np_waited, ahead_bad);
     fflush(stdout);
     np_stop();
     return 0;

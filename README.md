@@ -108,4 +108,5 @@ MIT ([LICENSE](LICENSE)), except [mednafen/](mednafen/): GPL-2.0-or-later, as Me
 
 - **Sonic Z-Treme** (XL2): 2 players.
 - **Aguzzino** (Doom engines on the Saturn): 2 to 4 players, with bots. It speaks protocol 1, the relay's first
-  version; new games use protocol 2, which `saturn/netplay.c` speaks.
+  version; Sonic Z-Treme speaks protocol 2. New games use protocol 3, which `saturn/netplay.c` speaks: the relay
+  chooses the input delay from each console's line, and sends the inputs of a step in one frame.

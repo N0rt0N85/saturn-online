@@ -16,9 +16,12 @@
  *  - the call: each sends "AGZ1" and a number of 4 bytes every 100 ms, until it has the other's; then "AGZ2" and its number,
  *    once. Every byte after the other's "AGZ2" is a frame. The lower number (of the two "AGZ2") is player 0. A console
  *    that receives its own number draws another.
- *  - the hellos: each console's 'B' goes to the other as it is. The game starts when both are alike (protocol 2, the same
- *    delay and game id, two players allowed): each console makes the relay's 'W' and 'G' itself. Unlike, the line closes:
- *    the other console plays another game, or other settings.
+ *  - the hellos: each console's 'B' goes to the other as it is. The game starts when both are alike (the same protocol,
+ *    2 or 3, delay and game id, two players allowed): each console makes the relay's 'W' and 'G' itself. Unlike, the line
+ *    closes: the other console plays another game, or other settings.
+ *  - protocol 3 with the delay left to the relay (0): player 0 plays it. It sends 'P' [n] every 100 ms, player 1's pipe
+ *    answers the same at once, and after NLP_PINGS answers player 0 sends 'D' [delay], chosen as the relay does
+ *    (PROTOCOL.md), and both start. Neither frame reaches netplay.c.
  *  - then the other console's frames, [type][length][payload], are given to netplay.c as the relay gives them,
  *    [type][length + 1][sender][payload], and its line's end (type 0, length 0) as the relay's 'Q'.
  */
@@ -27,6 +30,8 @@
 #define NLP_BRIDGE_FIELDS (60 * 3)      /* for "AGZw" */
 #define NLP_RELAY_FIELDS  (60 * 15)     /* then for "AGZo" */
 #define NLP_CABLE_FIELDS  (60 * 60)     /* for the other console */
+#define NLP_PINGS         4             /* the cable's round trips timed before player 0 chooses the delay */
+#define NLP_PING_FIELDS   (60 * 3)      /* at most: then it takes the largest delay */
 
 /* nl_idle once a field: 1 = the game cancels */
 static int nlpTick(unsigned long *last)
@@ -202,27 +207,77 @@ int nlp_cable_call(nl_pipe *p)
     return 0;
 }
 
-/* both hellos known: alike, the relay's 'W' and 'G'; unlike, the line closes */
+/* the game starts: the relay's 'W' and 'G' (with the delay in protocol 3) */
+static void nlpCableGo(nl_pipe *p, int delay)
+{
+    unsigned char f[4];
+    p->started = 1;
+    p->timing = 0;
+    f[0] = 'W'; f[1] = 2; f[2] = (unsigned char)p->me; f[3] = 2;
+    nlpPut(p, f, 4);
+    f[0] = 'G'; f[1] = delay ? 2 : 1; f[2] = 2; f[3] = (unsigned char)delay;
+    nlpPut(p, f, delay ? 4 : 3);
+}
+
+/* both hellos known: alike, the game starts (or player 0 times the line first); unlike, the line closes */
 static void nlpCableStart(nl_pipe *p)
 {
     const unsigned char *a = p->hello + 1, *b = p->their + 1;
-    int na = p->hello[0] - 1, nb = p->their[0] - 1, i, same;
-    unsigned char f[4];
-    if (p->started || !p->hello[0] || !p->their[0])
+    int na = p->hello[0] - 1, nb = p->their[0] - 1, id = a[0] == 3 ? 7 : 5, i, same;
+    if (p->started || p->timing || !p->hello[0] || !p->their[0])
         return;
-    same = na >= 5 && na == nb && a[0] == 2 && b[0] == 2 && a[2] == b[2] && a[3] <= 2 && b[3] <= 2 && a[4] >= 2 && b[4] >= 2;
-    for (i = 5; same && i < na; i++)
+    same = na >= id && na == nb && (a[0] == 2 || a[0] == 3) && a[0] == b[0] && a[2] == b[2] && a[3] <= 2 && b[3] <= 2 &&
+           a[4] >= 2 && b[4] >= 2;
+    for (i = id; same && i < na; i++)
         same = a[i] == b[i];
     if (!same)
     {
         p->closed = 1;
         return;
     }
-    p->started = 1;
-    f[0] = 'W'; f[1] = 2; f[2] = (unsigned char)p->me; f[3] = 2;
-    nlpPut(p, f, 4);
-    f[0] = 'G'; f[1] = 1; f[2] = 2;
-    nlpPut(p, f, 3);
+    if (a[0] == 2 || a[2])
+    {
+        nlpCableGo(p, a[0] == 2 ? 0 : a[2]);
+        return;
+    }
+    p->dmax = a[5] < b[5] ? a[5] : b[5];
+    p->step = a[6] < b[6] ? a[6] : b[6];
+    p->dmax = p->dmax < 1 ? 1 : p->dmax;
+    p->step = p->step < 1 ? 1 : p->step;
+    p->timing = p->me == 0 ? 1 : 2;
+    p->pn = p->got = p->worst = 0;
+    p->t0 = nl_fields;
+    p->pinged = nl_fields - 6;
+}
+
+/* player 0 times the cable: a 'P' every 100 ms, then the delay */
+static void nlpCableTime(nl_pipe *p)
+{
+    unsigned char f[3];
+    long ms;
+    int d;
+    if (p->timing != 1)
+        return;
+    if (p->got >= NLP_PINGS || (long)(nl_fields - p->t0) >= NLP_PING_FIELDS)
+    {
+        /* each pipe answers when netplay.c reads the line, once a field: a field of the round trip is that wait. What
+           is left, one way, with the relay's margin (PROTOCOL.md) */
+        ms = (long)(p->worst > 1 ? p->worst - 1 : 0) * 1000 / 60 / 2;
+        d = p->got ? (int)((ms * 5 / 4 + 4) / p->step) + 1 : p->dmax;
+        d = d < 1 ? 1 : d > p->dmax ? p->dmax : d;
+        f[0] = 'D'; f[1] = 1; f[2] = (unsigned char)d;
+        p->put(f, 3);
+        nlpCableGo(p, d);
+        return;
+    }
+    if ((long)(nl_fields - p->pinged) >= 6)
+    {
+        p->pinged = nl_fields;
+        p->sent_at[p->pn & 7] = nl_fields;
+        f[0] = 'P'; f[1] = 1; f[2] = (unsigned char)p->pn;
+        p->pn = (p->pn + 1) & 255;
+        p->put(f, 3);
+    }
 }
 
 /* the other console's whole frames, as the relay would give them, while out has room for one */
@@ -245,9 +300,27 @@ static void nlpCablePump(nl_pipe *p)
             f[0] = 'Q'; f[1] = 1; f[2] = (unsigned char)p->peer;
             nlpPut(p, f, 3);
         }
+        else if (t == 'P' && len == 1)  /* timing the cable: player 1 answers, player 0 counts */
+        {
+            if (p->timing == 1 && ((p->pn - p->raw[2]) & 255) <= 8)
+            {
+                i = (int)(nl_fields - p->sent_at[p->raw[2] & 7]);
+                p->worst = i > p->worst ? i : p->worst;
+                p->got++;
+            }
+            else if (p->timing != 1 && !p->started)
+                p->put(p->raw, 3);
+        }
+        else if (t == 'D' && len == 1)
+        {
+            if (p->timing == 2 && p->raw[2] >= 1 && p->raw[2] <= p->dmax)
+                nlpCableGo(p, p->raw[2]);
+            else if (p->timing == 2)
+                p->closed = 1;
+        }
         else if (t == 'B' && !p->their[0])
         {
-            p->their[0] = (unsigned char)((len > 21 ? 21 : len) + 1);
+            p->their[0] = (unsigned char)((len > 23 ? 23 : len) + 1);
             for (i = 1; i < p->their[0]; i++)
                 p->their[i] = p->raw[1 + i];
             nlpCableStart(p);
@@ -279,6 +352,7 @@ int nlp_recv(nl_pipe *p, void *data, int max)
         }
         return n;
     }
+    nlpCableTime(p);
     nlpCablePump(p);
     n = p->out_n < max ? p->out_n : max;
     for (k = 0; k < n; k++)
@@ -297,7 +371,7 @@ int nlp_send(nl_pipe *p, const void *data, int n)
         return 0;
     if (p->cable && !p->hello[0] && n >= 2 && d[0] == 'B' && 2 + d[1] <= n)
     {
-        p->hello[0] = (unsigned char)((d[1] > 21 ? 21 : d[1]) + 1);   /* kept to compare with the other's */
+        p->hello[0] = (unsigned char)((d[1] > 23 ? 23 : d[1]) + 1);   /* kept to compare with the other's */
         for (i = 1; i < p->hello[0]; i++)
             p->hello[i] = d[1 + i];
     }

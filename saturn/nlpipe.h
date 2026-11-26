@@ -24,7 +24,11 @@ typedef struct nl_pipe
     int cable, closed, at, type, left;
     int me, peer, started, peer_gone;           /* the cable: player numbers; the game started (both hellos alike); the
                                                    other console hung up */
-    unsigned char hello[22], their[22];         /* the cable: the hellos ('B' payloads), [0] = their length + 1 */
+    unsigned char hello[24], their[24];         /* the cable: the hellos ('B' payloads), [0] = their length + 1 */
+    int timing;                                 /* the cable, the delay to choose: 1 player 0 times the line, 2 player 1
+                                                   waits for its choice */
+    int pn, got, worst, dmax, step;             /* its pings: sent, answered, the longest round trip (fields) */
+    unsigned long t0, pinged, sent_at[8];
     unsigned char raw[260];                     /* the cable: a frame from the other console, until whole */
     int raw_n;
     unsigned char out[600];                     /* the cable: what nl_recv gives, as from a relay */

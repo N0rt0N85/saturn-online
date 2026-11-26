@@ -4,6 +4,8 @@
  *
  * The rule that makes it work: the game state (the squares) only changes from np_rec(), never from the local pad, and
  * only by the number of fields np_step() returns. Where the squares start comes from player 0, through np_share().
+ * The input delay is the relay's choice (np_delay 0), and your own square is drawn ahead of the state from np_ahead(): it
+ * answers the pad at once, with nothing guessed.
  */
 #include <jo/jo.h>
 #include "../netlink.h"
@@ -198,7 +200,7 @@ static void play(void)
     unsigned char rec[NP_REC_BYTES] = {0};
     unsigned long sum, now = nl_fields;
     char b[48];
-    int p, fields;
+    int p, k, fields, ax, ay;
 
     /* send this console's pad, get everyone's for this step */
     rec[0] = local_pad();
@@ -235,10 +237,30 @@ static void play(void)
         np_sums(&sum);
     }
 
-    /* what is drawn may differ between consoles, the state may not */
+    /* what is drawn may differ between consoles, the state may not. Your square is drawn where it will be: the pads
+       this console already sent (np_ahead) will be played on every console, so moving it now guesses nothing */
+    ax = square_x[np_local];
+    ay = square_y[np_local];
+    for (k = 1; k <= np_game_delay; k++)
+    {
+        unsigned char r = np_ahead(k)[0];
+        int d = SPEED * fields;         /* the coming steps' length is not known yet: this one's */
+        if (r & REC_UP)
+            ay -= d;
+        if (r & REC_DOWN)
+            ay += d;
+        if (r & REC_LEFT)
+            ax -= d;
+        if (r & REC_RIGHT)
+            ax += d;
+        ax = clamp(ax, -150, 150);
+        ay = clamp(ay, -100, 100);
+    }
     for (p = 0; p < np_players; p++)
-        jo_sprite_draw3D(sprite_square[p], square_x[p], square_y[p], 500);
-    jo_sprite_draw3D(sprite_you, square_x[np_local], square_y[np_local], 400);
+        if (p != np_local)
+            jo_sprite_draw3D(sprite_square[p], square_x[p], square_y[p], 500);
+    jo_sprite_draw3D(sprite_square[np_local], ax, ay, 500);
+    jo_sprite_draw3D(sprite_you, ax, ay, 400);
     sprintf(b, "PLAYER %d OF %d    STEP %d", np_local + 1, np_players, np_step_n);
     jo_print(1, 1, b);
     if (np_desync >= 0)
@@ -246,7 +268,7 @@ static void play(void)
     else
         sprintf(b, "IN SYNC, %d CHECKS      ", np_sums_checked);
     jo_print(1, 2, b);
-    sprintf(b, "%d BAUD, %d BYTES LOST  ", nl_baud, nl_lost);
+    sprintf(b, "%d BAUD, DELAY %d, %d BYTES LOST  ", nl_baud, np_game_delay, nl_lost);
     jo_print(1, 27, b);
 }
 

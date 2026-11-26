@@ -10,8 +10,9 @@
  *  - "cable": a console on the link cable, its pipe NL_PC_PIPE ("listen:port" on one PC console, "host:port" on the
  *    other): nlpipe.c's game of two, as on a Saturn. NL_PC_SEED=n draws the same number on both (two emulated Saturns
  *    started alike do).
- * The field clock is a thread, 60 fields a second: do not call nl_vblank yourself. nl_recv waits 1 ms at most when
- * nothing came, so that a busy loop around it does not burn a core. NL_PC_LOSE=n drops the n-th byte received (and
+ * The field clock is a thread, 60 fields a second: do not call nl_vblank yourself. nl_connected waits 1 ms at most for
+ * the line, so that netplay.c's waiting loops, which ask it, do not burn a core; nl_recv never waits (Windows makes 1 ms
+ * about 15: a step that already had its records would pay it). NL_PC_LOSE=n drops the n-th byte received (and
  * counts it in nl_lost): what a lost byte does to a game. NL_PC_DREAMPI=1 (relay only) throws away what the console sends
  * right after the call, as a DreamPi does (PROTOCOL.md): 0.2 s, then for as long as bytes keep coming 50 ms apart.
  *
@@ -27,6 +28,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <mmsystem.h>
 #include <process.h>
 typedef SOCKET nlSock;
 #define NL_NOSOCK INVALID_SOCKET
@@ -95,6 +97,7 @@ static DWORD WINAPI nlClock(LPVOID unused)
 
 static void nlClockStart(void)
 {
+    timeBeginPeriod(1);                 /* Sleep(1) is 1 ms, not the default 15.6: the fields come on time */
     CreateThread(NULL, 0, nlClock, NULL, 0, NULL);
 }
 #else
@@ -404,6 +407,8 @@ int nl_connected(void)
     int n;
     if (!nlUp)
         return 0;
+    if (nlInR >= nlInN)
+        nlReady(nlS, 1);                /* netplay.c asks while it waits: 1 ms for the line, not a core */
     if (nlMode != NL_RELAY)
         return nlp_connected(&nlPipe);
     n = recv(nlS, &c, 1, MSG_PEEK);
@@ -431,19 +436,20 @@ int nl_send(const void *data, int n)
 
 int nl_recv(void *data, int max)
 {
+    int n = 0;
     if (nlS == NL_NOSOCK || max <= 0)
         return 0;
-    if (nlInR >= nlInN && !nlReady(nlS, 1))
-        return nlMode != NL_RELAY ? nlp_recv(&nlPipe, data, max) : 0;
-    if (nlMode != NL_RELAY)
-        return nlp_recv(&nlPipe, data, max);
+    if (nlInR >= nlInN && !nlReady(nlS, 0))
+        n = nlMode != NL_RELAY ? nlp_recv(&nlPipe, data, max) : 0;
+    else if (nlMode != NL_RELAY)
+        n = nlp_recv(&nlPipe, data, max);
+    else
     {
         unsigned char *d = (unsigned char *)data;
-        int n = 0;
         while (n < max && (nlFill(), nlInR < nlInN))
             d[n++] = nlIn[nlInR++];
-        return n;
     }
+    return n;
 }
 
 void nl_close(void)

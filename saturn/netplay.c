@@ -12,12 +12,15 @@
  *  - A console that leaves: the relay forwards everything it sent, then its 'Q' (PROTOCOL.md). So every console knows the
  *    same last step for it: the game ends at the next one, or with np_play_on goes on without it, the same everywhere.
  *
- * Relay frames are [type][length][payload] (PROTOCOL.md). To the relay: 'B' hello, protocol 2:
- * [2][flags][delay][min][max][game id]. From the relay: 'W' [number][players], 'L' [hall info], 'G' [players],
- * 'Q' [number of a console that left]. Any other frame goes to the other consoles as [type][length+1][sender][payload]:
- *   'I' [step lo][step hi][fields][record]       a player's input for a step
+ * Relay frames are [type][length][payload] (PROTOCOL.md). To the relay: 'B' hello, protocol 3:
+ * [3][flags][delay, 0: the relay's choice][min][max][NP_DELAY_MAX][ms per step][game id]. From the relay: 'P' [n] in the
+ * hall (answered with the same 'P': the relay times the line), 'W' [number][players], 'L' [hall info], 'G' [players]
+ * [delay], 'Q' [number of a console that left][its last step lo][hi]. A console's 'I' [step lo][step hi][fields][record]
+ * reaches the others grouped by step: 'J' [step lo][step hi], then [sender << 4 | fields][record] for each. Any other
+ * frame goes to the other consoles as [type][length+1][sender][payload]:
  *   'H' [step lo][step hi][NP_SUMS x 4 bytes]    checksums after a step (little endian)
  *   'S' [data]                                   np_share, from player 0
+ * On the link cable (nlpipe.c), 'I' comes as such, [sender][step lo][step hi][fields][record].
  */
 
 #if NP_DELAY_MAX <= 7
@@ -36,12 +39,12 @@
 /* the settings fit the relay's frames (254 payload bytes, one taken by the sender), the rings and the relay's seats */
 typedef char npCheckRec[(NP_REC_BYTES >= 1 && 3 + NP_REC_BYTES <= 254) ? 1 : -1];
 typedef char npCheckSums[(NP_SUMS >= 1 && 2 + 4 * NP_SUMS <= 254) ? 1 : -1];
-typedef char npCheckDelay[(NP_DELAY >= 1 && NP_DELAY <= NP_DELAY_MAX && NP_DELAY_MAX <= 31) ? 1 : -1];
+typedef char npCheckDelay[(NP_DELAY >= 0 && NP_DELAY <= NP_DELAY_MAX && NP_DELAY_MAX >= 1 && NP_DELAY_MAX <= 31) ? 1 : -1];
 typedef char npCheckPlayers[(NP_MAXP >= 2 && NP_MAXP <= 16) ? 1 : -1];
 typedef char npCheckRx[(NP_RX_NEED <= NL_RX_BYTES) ? 1 : -1];
 
 int np_on, np_players, np_local, np_step_n, np_desync = -1, np_desync_which, np_sums_checked, np_end, np_fail, np_bot;
-int np_delay = NP_DELAY, np_play_on, np_hello_wait = NP_HELLO_WAIT;
+int np_delay = NP_DELAY, np_play_on, np_hello_wait = NP_HELLO_WAIT, np_step_ms = NP_STEP_MS, np_game_delay;
 int (*np_waiting)(int fields);
 unsigned long np_waited;
 unsigned char np_hall[5];
@@ -51,7 +54,7 @@ static unsigned char npRecFields[NP_MAXP][NP_RING];
 static int npRecStep[NP_MAXP][NP_RING];
 static const unsigned char npZero[NP_REC_BYTES] = {0};
 static int npCur;                       /* the step np_step returned last */
-static int npD;                         /* this game's delay */
+static int npD;                         /* this game's delay (0 until the relay's 'G' gives it, when it chooses) */
 static int npLast[NP_MAXP];             /* the last step whose record came from each player */
 static unsigned char npGone[NP_MAXP];   /* its 'Q' came: it has no record after npLast */
 static int npLost0;                     /* nl_lost once connected */
@@ -124,19 +127,42 @@ static void npSumCompare(int p, int slot)
     }
 }
 
+/* another player's record for step s */
+static void npRecord(int sender, int s, int fields, const unsigned char *rec)
+{
+    int slot = s & (NP_RING - 1);
+    /* waiting at step n, this console has sent records up to n + delay; another can then enter step n + delay + 1 and
+       send its record for n + 2 * delay + 1. Every record before n has come */
+    if (sender >= np_players || sender == npWelcome || s < np_step_n || s > np_step_n + 2 * npD + 1)
+    {
+        npGarbled();
+        return;
+    }
+    npRecStep[sender][slot] = s;
+    npRecFields[sender][slot] = (unsigned char)fields;
+    npCopy(npRecs[sender][slot], rec, NP_REC_BYTES);
+    if (s > npLast[sender])
+        npLast[sender] = s;
+}
+
 static void npFrame(int type, const unsigned char *p, int n)
 {
     int k, s, slot;
     switch (type)
     {
+        case 'P':                       /* the relay times the line: the same frame back, at once */
+            if (!npGo && n == 1)
+                npSend('P', p, 1);
+            break;
         case 'W':
             if (n >= 1)
                 npWelcome = p[0];       /* the last one before 'G' is final */
             break;
-        case 'G':
+        case 'G':                       /* [players][delay] */
             if (n >= 1)
             {
                 np_players = p[0];
+                npD = n >= 2 ? p[1] : 0;    /* checked by np_connect */
                 npGo = 1;
             }
             break;
@@ -144,32 +170,35 @@ static void npFrame(int type, const unsigned char *p, int n)
             if (n >= 5)
                 npCopy(np_hall, p, 5);
             break;
-        case 'Q':
+        case 'Q':                       /* [number][its last step lo][hi]: its records up to there are still played */
             if (npGo && n >= 1 && p[0] < np_players && p[0] != npWelcome)
-                npGone[p[0]] = 1;       /* its records up to npLast came before: they are still played */
+            {
+                npGone[p[0]] = 1;
+                if (n >= 3 && (s = npFull(p[1] | (p[2] << 8))) > npLast[p[0]])
+                    npLast[p[0]] = s;   /* they may come after the 'Q', grouped with later records of the others */
+            }
             break;
-        case 'I':                       /* [sender][step lo][step hi][fields][record] */
+        case 'J':                       /* [step lo][step hi], then [sender << 4 | fields][record] per player */
             if (!npGo)
                 break;
-            if (n != 4 + NP_REC_BYTES || p[0] >= np_players || p[0] == npWelcome)
+            if (n < 2 || (n - 2) % (1 + NP_REC_BYTES))
             {
                 npGarbled();
                 break;
             }
-            s = npFull(p[1] | (p[2] << 8));
-            /* waiting at step n, this console has sent records up to n + delay; another can then enter step
-               n + delay + 1 and send its record for n + 2 * delay + 1. Every record before n has come */
-            if (s < np_step_n || s > np_step_n + 2 * npD + 1)
+            s = npFull(p[0] | (p[1] << 8));
+            for (k = 2; k < n && !np_end; k += 1 + NP_REC_BYTES)
+                npRecord(p[k] >> 4, s, p[k] & 15, p + k + 1);
+            break;
+        case 'I':                       /* the cable: [sender][step lo][step hi][fields][record] */
+            if (!npGo)
+                break;
+            if (n != 4 + NP_REC_BYTES)
             {
                 npGarbled();
                 break;
             }
-            slot = s & (NP_RING - 1);
-            npRecStep[p[0]][slot] = s;
-            npRecFields[p[0]][slot] = p[3];
-            npCopy(npRecs[p[0]][slot], p + 4, NP_REC_BYTES);
-            if (s > npLast[p[0]])
-                npLast[p[0]] = s;
+            npRecord(p[0], npFull(p[1] | (p[2] << 8)), p[3], p + 4);
             break;
         case 'H':                       /* [sender][step lo][step hi][sums] */
             if (!npGo)
@@ -215,7 +244,7 @@ static void npPump(void)
 static void npReset(void)
 {
     int p, s;
-    np_on = np_end = np_fail = npGo = npWelcome = npInLen = 0;
+    np_on = np_end = np_fail = npGo = npWelcome = npInLen = npD = np_game_delay = 0;
     np_players = np_local = np_step_n = npCur = 0;
     np_desync = -1;
     np_desync_which = np_sums_checked = 0;
@@ -258,11 +287,11 @@ static int npNoGame(int why)
 
 int np_connect(const char *number, const char *game_id, int min_players, int max_players, int (*idle)(int state))
 {
-    unsigned char b[5 + 16];
-    int n = 0, ok, why;
+    unsigned char b[7 + 16];
+    int n = 0, ok, why, ask;
     unsigned long t0, last;
     npReset();
-    npD = np_delay < 1 ? 1 : np_delay > NP_DELAY_MAX ? NP_DELAY_MAX : np_delay;
+    ask = np_delay < 1 ? 0 : np_delay > NP_DELAY_MAX ? NP_DELAY_MAX : np_delay;
     max_players = max_players < 2 ? 2 : max_players > NP_MAXP ? NP_MAXP : max_players;
     min_players = min_players < 2 ? 2 : min_players > max_players ? max_players : min_players;
     last = nl_fields - 1;
@@ -301,15 +330,17 @@ int np_connect(const char *number, const char *game_id, int min_players, int max
     }
     while (n < 16 && game_id[n])
     {
-        b[5 + n] = (unsigned char)game_id[n];
+        b[7 + n] = (unsigned char)game_id[n];
         n++;
     }
-    b[0] = 2;                           /* protocol 2 */
+    b[0] = 3;                           /* protocol 3 */
     b[1] = np_bot ? 1 : 0;
-    b[2] = (unsigned char)npD;
+    b[2] = (unsigned char)ask;
     b[3] = (unsigned char)min_players;
     b[4] = (unsigned char)max_players;
-    npSend('B', b, 5 + n);
+    b[5] = NP_DELAY_MAX;
+    b[6] = (unsigned char)(np_step_ms < 1 ? 1 : np_step_ms > 255 ? 255 : np_step_ms);
+    npSend('B', b, 7 + n);
     t0 = nl_fields;
     while (!npGo)
     {
@@ -328,8 +359,10 @@ int np_connect(const char *number, const char *game_id, int min_players, int max
         if ((long)(nl_fields - t0) > 60L * NP_HALL_SECONDS)
             return npNoGame(NP_FAIL_HALL);
     }
-    if (np_players < 2 || np_players > max_players || npWelcome >= np_players)
+    if (np_players < 2 || np_players > max_players || npWelcome >= np_players || npD < 1 || npD > NP_DELAY_MAX ||
+        (ask && npD != ask))
         return npNoGame(NP_FAIL_RELAY);
+    np_game_delay = npD;
     np_local = npWelcome;
     np_on = 1;
     return 1;
@@ -437,6 +470,14 @@ int np_step(const void *rec, int fields)
 int np_present(int player)
 {
     return np_on && player >= 0 && player < np_players && npPresent(player, npCur);
+}
+
+const unsigned char *np_ahead(int k)
+{
+    int s = npCur + k, slot = s & (NP_RING - 1);
+    if (!np_on || k < 1 || k > npD || npRecStep[np_local][slot] != s)
+        return npZero;
+    return npRecs[np_local][slot];
 }
 
 const unsigned char *np_rec(int player)

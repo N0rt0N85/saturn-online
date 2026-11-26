@@ -1,4 +1,4 @@
-# Wire protocol, versions 1 and 2
+# Wire protocol, versions 1 to 3
 
 Enough to write the console side of a game. The relay only uses single bytes; every multi-byte value of your game is yours.
 
@@ -15,8 +15,9 @@ Everything, both ways, is a frame:
 
 `type` is an ASCII letter, `length` 0..255. TCP may split or glue frames: cut the stream with the length byte.
 
-The relay sends `W`, `G`, `Q`, `L`. A console sends `B` (once, to say hello); any other type is opaque to the relay. Do not
-send `W`, `G`, `Q` or `L` yourself, the other consoles could take them for relay frames.
+The relay sends `W`, `G`, `Q`, `L`, and in protocol 3 `P` and `J`. A console sends `B` (once, to say hello); in protocol 3
+it also answers `P`, and the relay reads its `I` (below). Any other type is opaque to the relay. Do not send `W`, `G`, `Q`,
+`L` or `J` yourself, the other consoles could take them for relay frames.
 
 ## AUTH (only when the relay has a secret)
 
@@ -50,8 +51,37 @@ Protocol 2, `B` of 5 to 21 bytes:
 own seats: `max` is clamped to 2..16, `min` to 2..max. The group key is (2, delay, min, max, game id), after clamping; game id
 bytes past 16 are ignored. `delay` is opaque to the relay: it keeps consoles with different lockstep delays apart.
 
-Any other `B` (a protocol byte other than 1 or 2, a protocol 1 `B` under 3 bytes, a protocol 2 `B` under 5 bytes) closes the
-connection. A second `B` is ignored. Consoles of different groups never share a hall or a game.
+Protocol 3, `B` of 7 to 23 bytes:
+
+    [3][flags][delay][min seats][max seats][delay max][ms per step][game id: 0..16 ASCII bytes]
+
+As protocol 2, plus: `delay` 0 asks the relay to choose the input delay ("Protocol 3: the delay", below), 1..31 is a fixed
+delay as before. `delay max` is the largest delay the console takes (its buffers), `ms per step` the length of one step of
+the game (17 at 60 steps a second, 33 at 30). The group key is (3, delay, min, max, game id): consoles that let the relay
+choose only meet each other. Of a game's consoles the relay takes the smallest `delay max` and `ms per step`.
+
+Any other `B` (a protocol byte other than 1 to 3, a protocol 1 `B` under 3 bytes, a protocol 2 `B` under 5 bytes, a
+protocol 3 `B` under 7 bytes) closes the connection. A second `B` is ignored. Consoles of different groups never share a
+hall or a game.
+
+## Protocol 3: the delay
+
+An input read at step `s` is played at step `s + delay`: it has `delay` steps to reach every other console, through the
+relay. Too short, every console waits for it at every step and the game slows down; too long, the game answers the pad
+later than it could. With `delay` 0 in their `B`, the relay times each console's line in the hall and chooses:
+
+1. Every 250 ms it sends a console in the hall `P` `[n]`. The console sends the same `P` `[n]` back at once (within a
+   field: `netplay.c` reads the line once a field). The relay keeps each console's last 8 round trips.
+2. A game starts when its hall would start it ("When a hall starts a game") and each of its consoles has 3 round trips,
+   or 3 s after that console's `B`.
+3. Its delay: `t` is each console's longest round trip. The longest path, from one console to another through the relay,
+   is half the round trip of each of the two slowest: `one way = (t1 + t2) / 2`. With a quarter more and 4 ms for the
+   jitter the samples missed, `delay = floor((one way x 1.25 + 4 ms) / ms per step) + 1`, between 1 and the smallest
+   `delay max`. A console with no round trip at all gets that largest delay.
+4. `G` carries it: `[players][delay]`.
+
+For example two consoles at 100 ms of round trip each, 60 steps a second: one way 100 ms, 129 ms with the margin, delay 8.
+The relay logs the choice: `game 1 started in [...], delay 8 (round trips 101, 98 ms)`.
 
 ## Relay frames
 
@@ -60,12 +90,15 @@ connection. A second `B` is ignored. Consoles of different groups never share a 
 bots), so it can repeat. At launch every console of the game gets its real `W` `[number][players in this game]` (numbers 0.. in
 order of arrival), right before `G`. **Keep the last `W` received before `G`.** Consoles that stay in the hall get nothing new.
 
-`G` go, `[players]`. The game starts now. Nobody joins a game that has started: a late console waits in the next hall.
+`G` go, `[players]`, in protocol 3 `[players][delay]` (the relay's choice, or the fixed delay of the `B`). The game starts
+now. Nobody joins a game that has started: a late console waits in the next hall.
 
 `Q` a console left, `[its number]`, sent to the others of a game when one leaves, is cut, or does not read what the relay
 sends (see the limits). Every frame that console sent before reaches the others before its `Q`, so they all know its last
-frame. The game goes on, your game decides what a missing console means (`saturn/netplay.c` ends the game at the first step
-the leaver did not send, or with `np_play_on` goes on without it).
+frame. In protocol 3, `[its number][last step lo][last step hi]`: the last step of its `I` frames (only `[its number]` if
+it sent none). Its records up to that step may still come after the `Q`, in `J` frames that waited for another console.
+The game goes on, your game decides what a missing console means (`saturn/netplay.c` ends the game at the first step the
+leaver did not send, or with `np_play_on` goes on without it).
 
 `L` hall info, `[humans waiting][bots waiting][games running in your group][consoles playing in them][seconds before start]`,
 sent in the hall each time it changes. Seconds: 255 no start planned (no human, too few consoles, or waiting for the hall to
@@ -80,6 +113,19 @@ Every frame a console sends, whatever its type, goes to all the other consoles o
 
 The sender number is the one of its final `W`. The sender does not get its frame back, order is kept per sender. A payload is
 254 bytes at most: a 255-byte payload is dropped (logged once per game). Frames sent in the hall are ignored, never forwarded.
+
+**Protocol 3 groups the inputs by step.** A console's `I` `[step lo][step hi][fields][record]` is not forwarded as it is. A
+console gets step `s` once every other console still in the game sent its `I` for `s` (one that left sent all of its own
+before), in one frame:
+
+    'J' [step lo][step hi], then for each other player, by number: [number << 4 | fields][record]
+
+`fields` is cut to 1..15. When they do not fit in 254 bytes, more `J` of the same step follow. Steps start at 0 and follow
+each other: the relay hands step `s` to a console after step `s - 1`. Waiting for the last record costs nothing: a console
+cannot play a step before it has all of them. What it saves: a console receives `4 + (C - 1) x (1 + R)` bytes per step
+instead of `(C - 1) x (6 + R)`, for `C` consoles and records of `R` bytes: 19 instead of 30 at four players with 4 bytes.
+A console more than 256 steps ahead of what the relay could hand on is dropped. `P` frames in a game are ignored; every
+other type is forwarded as above.
 
 ## When a hall starts a game
 
@@ -97,6 +143,7 @@ closed (they are expected to redial).
 | What | Value |
 |------|-------|
 | `B` after connecting | 2 s, else closed |
+| Protocol 3, timing the line | a `P` every 250 ms in the hall; a game waits for 3 round trips per console, 3 s at most |
 | AUTH complete | 5 s, else closed |
 | A console that does not read | dropped when what the relay queued for it has not moved for 2 s, or passes 64 KB. Nobody else waits for it |
 | A line that vanished without closing | TCP keepalive: dropped after about 90 s (60 s idle, then 3 probes 10 s apart) |
@@ -109,9 +156,10 @@ dead line by itself.
 ## Typical sequence
 
 1. Connect (AUTH, then read `0x01`, if the relay has a secret). Send `B`.
-2. Read `W` (hall), then `L` frames: show the hall. Ignore the rest.
-3. Read `W` then `G`: the game starts. Keep that `W`.
-4. Play: send frames, read the others' frames with their sender number. On `Q`, handle the missing console.
+2. Read `W` (hall), then `L` frames: show the hall. Protocol 3: answer each `P` with the same `P`. Ignore the rest.
+3. Read `W` then `G`: the game starts, with the delay of `G` in protocol 3. Keep that `W`.
+4. Play: send frames, read the others' frames with their sender number (protocol 3: the records in `J`). On `Q`, handle
+   the missing console.
 5. Close the connection to leave. Read what is left first, or half-close and read to the end: a TCP connection closed with
    unread bytes is reset, and the relay may lose the frames you sent last.
 
@@ -139,8 +187,13 @@ relay's part for the other ([saturn/nlpipe.c](saturn/nlpipe.c)).
 1. Each console sends `AGZ1` and a number of 4 bytes, big-endian, every 100 ms, until it has the other's; then `AGZ2` and
    its number, once. Every byte after the other's `AGZ2` is a frame. The lower of the two `AGZ2` numbers is player 0. A
    console that receives its own number (two consoles that drew alike) draws another.
-2. Each console sends its `B` as to a relay. When both are known and alike (protocol 2, the same delay and game id, a
-   minimum of 2 seats at most and a maximum of 2 at least), each console makes the relay's `W` `[its number][2]` and `G`
-   `[2]` itself. Unlike: the line closes.
-3. Then each console's frames go to the other as they are, `[type][length][payload]`, and the receiver hands them on in
-   the relay's form, `[type][length + 1][sender][payload]`. The line's end (type 0, length 0) becomes the relay's `Q`.
+2. Each console sends its `B` as to a relay. When both are known and alike (protocol 2 or 3 on both, the same delay and
+   game id, a minimum of 2 seats at most and a maximum of 2 at least), each console makes the relay's `W` `[its number][2]`
+   and `G` `[2]` (protocol 3: `[2][delay]`) itself. Unlike: the line closes.
+3. Protocol 3 with delay 0: player 0 times the cable. It sends `P` `[n]` every 100 ms, player 1 sends the same back at once,
+   and after 4 answers (3 s at most) player 0 sends `D` `[delay]` and both start. The delay follows the relay's rule with
+   the cable's one way, half the longest round trip less a field (each side answers once a field). Neither frame reaches
+   the game.
+4. Then each console's frames go to the other as they are, `[type][length][payload]`, and the receiver hands them on in
+   the relay's form, `[type][length + 1][sender][payload]`: on the cable, records stay `I` frames, never `J`. The line's
+   end (type 0, length 0) becomes the relay's `Q`, with no step: the cable keeps the order.

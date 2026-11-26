@@ -5,8 +5,9 @@
     python3 run_tests.py            (Windows: py run_tests.py)
 
 Builds squares_pc with $CC (default: gcc, else cc), starts relay.py on 127.0.0.1 and a free port for each test, and
-plays games of two to four consoles: lockstep, delays, sharing, leaving, a lost byte, a desync, a console that stalls,
-a DreamPi that throws the first bytes away.
+plays games of two to four consoles: lockstep, the delay the relay chooses (on a long line too, through a proxy that
+holds every byte back), sharing, leaving, a lost byte, a desync, a console that stalls, a DreamPi that throws the first
+bytes away, the view ahead (np_ahead).
 """
 import json
 import os
@@ -14,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -33,7 +35,7 @@ def build():
     cmd = [cc, "-std=c99", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror", "-O1", "-o", EXE,
            os.path.join(HERE, "squares_pc.c"), os.path.join(HERE, "netlink_pc.c"), os.path.join(HERE, "..", "nlpipe.c"),
            os.path.join(HERE, "..", "netplay.c")]
-    cmd += ["-lws2_32"] if os.name == "nt" else ["-lpthread"]
+    cmd += ["-lws2_32", "-lwinmm"] if os.name == "nt" else ["-lpthread"]
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode:
         sys.exit("run_tests: build failed\n" + " ".join(cmd) + "\n" + r.stdout.decode(errors="replace"))
@@ -65,9 +67,64 @@ class Relay:
         self.p.stdout.close()
 
 
+class Lag:
+    """A TCP proxy in front of the relay that holds every byte back ms milliseconds, each way: a long line."""
+
+    def __init__(self, target, ms):
+        self.target, self.ms, self.socks = target, ms / 1000.0, []
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(8)
+        self.port = self.srv.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+                u = socket.create_connection(("127.0.0.1", self.target))
+            except OSError:
+                return
+            for s in (c, u):
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.socks += [c, u]
+            for a, b in ((c, u), (u, c)):
+                q = []
+                threading.Thread(target=self.read, args=(a, q), daemon=True).start()
+                threading.Thread(target=self.write, args=(b, q), daemon=True).start()
+
+    def read(self, a, q):
+        while True:
+            try:
+                d = a.recv(4096)
+            except OSError:
+                d = b""
+            q.append((time.perf_counter() + self.ms, d))
+            if not d:
+                return
+
+    def write(self, b, q):
+        while True:
+            if not q or q[0][0] > time.perf_counter():
+                time.sleep(0.001)
+                continue
+            d = q.pop(0)[1]
+            try:
+                if not d:
+                    b.shutdown(socket.SHUT_WR)
+                    return
+                b.sendall(d)
+            except OSError:
+                return
+
+    def stop(self):
+        for s in [self.srv] + self.socks:
+            s.close()
+
+
 class Case(unittest.TestCase):
     def setUp(self):
-        self.relay, self.bridges = None, []
+        self.relay, self.bridges, self.lags = None, [], []
 
     def tearDown(self):
         if self.relay:
@@ -75,14 +132,21 @@ class Case(unittest.TestCase):
         for b in self.bridges:
             b.terminate()
             b.wait(5)
+        for g in self.lags:
+            g.stop()
 
-    def play(self, consoles, relay_args=(), env=None, timeout=60, bridge=None):
+    def play(self, consoles, relay_args=(), env=None, timeout=60, bridge=None, lag=0):
         """consoles: one argument list per console, all started at once. Returns their JSON results. bridge: a pipe
-        port, for a PC bridge started after the consoles (one of them listens there, NL_PC_LINK=bridge)."""
+        port, for a PC bridge started after the consoles (one of them listens there, NL_PC_LINK=bridge). lag: ms each
+        way between every console and the relay."""
         if self.relay:
             self.relay.stop()
         self.relay = Relay(*relay_args)
-        base = dict(os.environ, MDFN_NLMODEM="127.0.0.1:%d" % self.relay.port)
+        port = self.relay.port
+        if lag:
+            self.lags.append(Lag(port, lag))
+            port = self.lags[-1].port
+        base = dict(os.environ, MDFN_NLMODEM="127.0.0.1:%d" % port)
         procs = []
         for k, args in enumerate(consoles):
             e = dict(base)
@@ -109,9 +173,35 @@ class Case(unittest.TestCase):
         rs = self.play([[], []])
         self.same_game(rs, 2)
         self.assertTrue(all(r["end"] == 0 and r["played"] == 600 and r["checks"] >= 29 for r in rs), rs)
+        self.assertTrue(all(r["delay"] == rs[0]["delay"] and 1 <= r["delay"] <= 2 for r in rs), rs)    # a fast line
+        self.assertTrue(all(r["ahead_bad"] == 0 for r in rs), rs)          # np_ahead gave what was played
 
     def test_delay_6(self):
-        self.same_game(self.play([["--delay", "6"]] * 2), 2)
+        rs = self.play([["--delay", "6"]] * 2)
+        self.same_game(rs, 2)
+        self.assertTrue(all(r["delay"] == 6 and r["ahead_bad"] == 0 for r in rs), rs)
+
+    def test_auto_delay_follows_the_line(self):
+        """60 ms each way between each console and the relay: 120 ms from one console to the other. The relay times
+        about 120 to 140 ms of round trip (the console answers once a field) and chooses about 11 steps (PROTOCOL.md).
+        Paced as a Saturn, one step a field, the game then waits no more than with the largest delay, 15: what is left
+        is the PC's own jitter (a step that misses a field makes the other console wait), not the line. A fixed delay
+        of 2 makes every step wait for it."""
+        def waited(args):
+            rs = self.play([["--paced", "1"] + args] * 2, lag=60, timeout=90)
+            self.same_game(rs, 2)
+            return rs, sum(r["waited"] for r in rs)
+        rs, auto = waited([])
+        self.assertTrue(all(9 <= r["delay"] <= 12 and r["delay"] == rs[0]["delay"] for r in rs), rs)
+        _, most = waited(["--delay", "15"])
+        _, short = waited(["--delay", "2"])
+        self.assertLess(auto, most * 1.5 + 60, (auto, most, short))
+        self.assertGreater(short, 3 * auto, (auto, most, short))
+
+    def test_auto_delay_at_30_steps(self):
+        rs = self.play([["--step-ms", "33"]] * 2, lag=60, timeout=90)
+        self.same_game(rs, 2)
+        self.assertTrue(all(5 <= r["delay"] <= 6 for r in rs), rs)         # half as many steps as at 60 a second
 
     def test_three_of_two_to_four(self):
         rs = self.play([["--min", "2", "--max", "4"]] * 3, relay_args=["--start", "2"])
@@ -190,7 +280,13 @@ class Case(unittest.TestCase):
         return self.play([list(a) for a in args], env=e)
 
     def test_cable(self):
-        self.same_game(self.cable([], []), 2)
+        rs = self.cable([], [])
+        self.same_game(rs, 2)
+        self.assertTrue(all(r["delay"] == rs[0]["delay"] and 1 <= r["delay"] <= 2 for r in rs), rs)    # player 0 timed it
+        self.assertTrue(all(r["ahead_bad"] == 0 for r in rs), rs)
+        rs = self.cable(["--delay", "3"], ["--delay", "3"])
+        self.same_game(rs, 2)
+        self.assertTrue(all(r["delay"] == 3 for r in rs), rs)
 
     def test_cable_same_draw(self):
         """Two consoles that draw the same number (two emulators started alike, a little apart): they draw again, and
@@ -209,7 +305,7 @@ class Case(unittest.TestCase):
         rs = self.cable(["--quit", "1", "200"], ["--quit", "1", "200"])
         rest = [r for r in rs if r["player"] == 0][0]
         self.assertEqual(rest["end"], 2, rs)                                # NP_END_LEFT, at the first step not sent:
-        self.assertEqual(rest["played"], 202, rs)                           # the leaver had sent 2 steps ahead
+        self.assertEqual(rest["played"], 200 + rest["delay"], rs)           # the leaver had sent its delay ahead
         rs = self.cable(["--quit", "1", "200", "--play-on"], ["--quit", "1", "200", "--play-on"])
         rest = [r for r in rs if r["player"] == 0][0]
         self.assertEqual((rest["end"], rest["played"], rest["present"]), (0, 600, "10"), rs)

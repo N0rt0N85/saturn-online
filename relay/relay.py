@@ -5,8 +5,9 @@
 
 Each console (a Saturn through a DreamPi or a PC bridge, or Mednafen with the NetLink-modem cartridge) keeps one TCP
 connection. The relay gathers consoles of the same game in a hall, starts games, and inside a game forwards every frame of a
-console to the others. It has no clock and no game state. Sockets never block: a console that stops reading only hurts
-its own game. Wire format: PROTOCOL.md. Usage: README.md.
+console to the others. It has no game state. Protocol 3 games also get their input delay from the relay, which times
+each console's round trip in the hall, and each step's inputs grouped in one frame. Sockets never block: a console that
+stops reading only hurts its own game. Wire format: PROTOCOL.md. Usage: README.md.
 """
 import argparse
 import hashlib
@@ -27,6 +28,11 @@ KEEPALIVE = (60, 10, 3) # TCP keepalive: idle seconds, seconds between probes, p
 QUIET_LOG = 10.0        # seconds between two refusal log lines
 PROGRESS_LOG = 60.0     # seconds between two progress lines of a game
 HIDE_KEY = None         # --hide-addresses: the key of the hash logged instead of an address (new at each run)
+PING_EVERY = 0.25       # protocol 3, automatic delay: seconds between two 'P' to a console in the hall
+PING_KEEP = 8           # round trips kept per console: the delay takes the longest
+PING_NEED = 3           # round trips a console needs before its game starts
+PING_WAIT = 3.0         # seconds after its hello that a game waits for them at most (then it takes the largest delay)
+AHEAD_MAX = 256         # protocol 3: steps a console may be ahead of the others' delivery before it is dropped
 
 
 def frame(t, payload):
@@ -69,14 +75,42 @@ def printable(raw):
 
 
 def parse_hello(c, players):
-    """A 'B' payload -> (group key, bot, seats, minimum), or an error string."""
+    """A 'B' payload -> (group key, bot, seats, minimum, v3), or an error string. v3: None before protocol 3, else
+    {"delay": 0 (automatic) or 1..31, "dmax": largest delay the console takes, "step": ms per step}."""
+    if len(c) >= 7 and c[0] == 3:       # [3][flags][delay][min][max][delay max][ms per step][game id]
+        seats = max(2, min(16, c[4]))
+        low = max(2, min(seats, c[3]))
+        v3 = {"delay": min(31, c[2]), "dmax": max(1, min(31, c[5])), "step": max(1, c[6])}
+        d = "dA" if not v3["delay"] else "d%d" % v3["delay"]
+        return "v3 %s %d-%d %s" % (d, low, seats, printable(c[7:23])), c[1] & 1, seats, low, v3
     if len(c) >= 5 and c[0] == 2:       # [2][flags][delay][min][max][game id]
         seats = max(2, min(16, c[4]))
         low = max(2, min(seats, c[3]))
-        return "v2 d%d %d-%d %s" % (c[2], low, seats, printable(c[5:21])), c[1] & 1, seats, low
+        return "v2 d%d %d-%d %s" % (c[2], low, seats, printable(c[5:21])), c[1] & 1, seats, low, None
     if len(c) >= 3 and c[0] == 1:       # [1][bot][delay][game id]: seats set by --players
-        return "v1 d%d %s" % (c[2], printable(c[3:11])), 1 if c[1] else 0, players, 2
+        return "v1 d%d %s" % (c[2], printable(c[3:11])), 1 if c[1] else 0, players, 2, None
     return "bad hello (%d bytes, protocol %d)" % (len(c), c[0] if c else -1)
+
+
+def auto_delay(trips, step_ms, dmax):
+    """The input delay of a protocol 3 game, in steps: an input must reach every other console within delay x step.
+    trips: each console's longest round trip to the relay in seconds (None: not timed). The two slowest consoles are the
+    longest path, one way through the relay: half of each round trip. A quarter more and 4 ms, for the jitter the
+    samples missed."""
+    if len(trips) < 2 or None in trips:
+        return dmax
+    a, b = sorted(trips, reverse=True)[:2]
+    need_ms = (a + b) / 2 * 1000 * 1.25 + 4
+    return max(1, min(dmax, int(need_ms // step_ms) + 1))
+
+
+def step_frames(s16, chunks):
+    """Protocol 3: one step's records for one console, [step lo][step hi] then [sender << 4 | fields][record] each, in as
+    few 'J' frames as 254 bytes allow."""
+    out, per = b"", max(1, 252 // max(1, len(chunks[0]))) if chunks else 1
+    for i in range(0, len(chunks), per):
+        out += frame("J", bytes([s16 & 255, s16 >> 8]) + b"".join(chunks[i:i + per]))
+    return out
 
 
 class Relay:
@@ -164,10 +198,15 @@ class Relay:
         elif s in self.games:
             g = self.games.pop(s)
             k = g["c"].pop(s)
+            g["next"].pop(s, None)
             log("game %d, console %d left after %d frames, %.0f s" % (g["n"], k, g["frames"], time.monotonic() - g["t"]))
+            last = g["last"].get(k)                 # protocol 3: its last step, as its records may still wait for others
+            q = frame("Q", [k] + ([last & 255, last >> 8] if last is not None else []) if g["v3"] else [k])
             for c in list(g["c"]):
-                if not self.send(c, frame("Q", [k])):
+                if not self.send(c, q):
                     self.drop(c)
+            if g["v3"] and g["c"]:
+                self.deliver(g)                     # steps that waited only for it
             if not g["c"]:
                 log("game %d over" % g["n"])
             elif not g["closing"] and all(g["bot"][c] for c in g["c"]):
@@ -260,14 +299,15 @@ class Relay:
             log("%s closed (%s)" % (addr_str(addr), r))
             self.close(s)
             return
-        key, bot, seats, low = r
+        key, bot, seats, low, v3 = r
         h = self.halls.setdefault(key, {"m": {}, "last": 0.0, "seats": seats, "min": low})
         taken = {m["num"] for m in h["m"].values()}
         num = next((n for n in range(seats) if n not in taken), seats - 1)   # the start's 'W' gives the real number
         self.seq += 1
-        h["m"][s] = {"addr": addr, "seq": self.seq, "bot": bot, "num": num, "L": None}
+        h["m"][s] = {"addr": addr, "seq": self.seq, "bot": bot, "num": num, "L": None, "v3": v3, "t": time.monotonic(),
+                     "trips": [], "pings": {}, "pinged": 0.0, "pn": 0}
         self.where[s] = key
-        self.inbuf[s] = b""                     # frames sent in the hall are ignored
+        self.inbuf[s] = b""                     # frames sent in the hall are ignored, but protocol 3's answers to 'P'
         if not (bot and self.a.start):
             h["last"] = time.monotonic()        # an arriving bot does not restart the humans' countdown
         log("%s in [%s], %s, number %d (%d in the hall)" % (addr_str(addr), key, "bot" if bot else "human", num, len(h["m"])))
@@ -276,26 +316,46 @@ class Relay:
 
     # ---- games -------------------------------------------------------------------------------------------------------------
 
+    def timed(self, h, now):
+        """A protocol 3 hall with an automatic delay starts once each player has PING_NEED round trips, or PING_WAIT
+        after its hello."""
+        return all(not m["v3"] or m["v3"]["delay"] or len(m["trips"]) >= PING_NEED or now - m["t"] >= PING_WAIT
+                   for _, m in self.take(h))
+
     def start(self, key, h):
         players = self.take(h)
         self.ngames += 1
         g = {"n": self.ngames, "key": key, "c": {}, "bot": {}, "addr": {}, "t": time.monotonic(), "frames": 0,
-             "oversize": False, "closing": False}
+             "oversize": False, "closing": False, "v3": players[0][1]["v3"] is not None,
+             "pend": {}, "next": {}, "last": {}}
         g["told"] = g["t"]
         for k, (s, m) in enumerate(players):
             g["c"][s], g["bot"][s], g["addr"][s] = k, m["bot"], m["addr"]
+            g["next"][s] = 0
             self.games[s] = g
             del h["m"][s]
             del self.where[s]
         n = len(players)
+        note, go = "", [n]
+        if g["v3"]:
+            v = [m["v3"] for _, m in players]
+            delay = v[0]["delay"]
+            if not delay:
+                trips = [max(m["trips"]) if m["trips"] else None for _, m in players]
+                delay = auto_delay(trips, min(x["step"] for x in v), min(x["dmax"] for x in v))
+                note = ", delay %d (round trips %s ms)" % (delay, ", ".join("?" if t is None else "%.0f" % (t * 1000)
+                                                                            for t in trips))
+            go = [n, delay]
         for s, k in list(g["c"].items()):
-            if not (self.send(s, frame("W", [k, n])) and self.send(s, frame("G", [n]))):
+            if not (self.send(s, frame("W", [k, n])) and self.send(s, frame("G", go))):
                 self.drop(s)
         nb = sum(g["bot"].values())
-        log("game %d started in [%s]: %d humans, %d bots (%d stay in the hall)" % (g["n"], key, n - nb, nb, len(h["m"])))
+        log("game %d started in [%s]: %d humans, %d bots (%d stay in the hall)%s" % (g["n"], key, n - nb, nb, len(h["m"]),
+                                                                                    note))
 
     def forward(self, s):
-        """Every frame of a console goes to the other consoles of its game, its number inserted after the length."""
+        """Every frame of a console goes to the other consoles of its game, its number inserted after the length. In
+        protocol 3, its 'I' frames are grouped by step instead (deliver), and late 'P' answers are dropped."""
         g = self.games[s]
         k = g["c"][s]
         while s in self.games:
@@ -310,15 +370,72 @@ class Relay:
                     g["oversize"] = True
                     log("game %d, console %d sent a frame of %d bytes (254 at most): dropped" % (g["n"], k, n))
                 continue
-            out = bytes([t, n + 1, k]) + payload
-            for c in list(g["c"]):
-                if c is not s and not self.send(c, out):
-                    self.drop(c)
-            g["frames"] += 1
+            if g["v3"] and t == ord("P"):
+                continue                        # a round trip answered late
+            if g["v3"] and t == ord("I"):       # [step lo][step hi][fields][record]: grouped by step ('J')
+                if n < 3:
+                    continue
+                s16 = payload[0] | payload[1] << 8
+                g["pend"].setdefault(s16, {})[k] = bytes([k << 4 | max(1, min(15, payload[2]))]) + payload[3:]
+                g["last"][k] = s16
+                g["frames"] += 1
+                if len(g["pend"]) > AHEAD_MAX:
+                    log("game %d, console %d is %d steps ahead of the others: dropped" % (g["n"], k, AHEAD_MAX))
+                    self.drop(s)
+                    return
+                self.deliver(g)
+            else:
+                out = bytes([t, n + 1, k]) + payload
+                for c in list(g["c"]):
+                    if c is not s and not self.send(c, out):
+                        self.drop(c)
+                g["frames"] += 1
             now = time.monotonic()
             if now - g["told"] >= PROGRESS_LOG:
                 g["told"] = now
                 log("game %d, %d frames, %.0f s" % (g["n"], g["frames"], now - g["t"]))
+
+    def deliver(self, g):
+        """Protocol 3: each console gets a step once every other console still in the game sent its record for it (one
+        that left sent all of its records before). Waiting costs nothing: a console cannot play a step before it has
+        every record of it."""
+        for c in list(g["next"]):
+            if c not in g["c"]:
+                continue                        # dropped by an earlier send of this loop
+            me = g["c"][c]
+            while True:
+                s16 = g["next"][c]
+                e = g["pend"].get(s16)
+                if e is None or any(k not in e for k in g["c"].values() if k != me):
+                    break
+                chunks = [e[k] for k in sorted(e) if k != me]
+                g["next"][c] = (s16 + 1) & 0xffff
+                if chunks and not self.send(c, step_frames(s16, chunks)):
+                    self.drop(c)
+                    break
+        for s16 in list(g["pend"]):            # delivered to everyone still there
+            if all(0 < (g["next"][c] - s16) & 0xffff < 32768 for c in g["c"]):
+                del g["pend"][s16]
+
+    def hall_frames(self, s, m, now):
+        """Protocol 3 in a hall: the answers to 'P'. Anything else is ignored."""
+        while True:
+            buf = self.inbuf[s]
+            if len(buf) < 2 or len(buf) < 2 + buf[1]:
+                return
+            t, payload = buf[0], buf[2:2 + buf[1]]
+            self.inbuf[s] = buf[2 + buf[1]:]
+            if t == ord("P") and len(payload) == 1 and payload[0] in m["pings"]:
+                m["trips"] = (m["trips"] + [now - m["pings"].pop(payload[0])])[-PING_KEEP:]
+
+    def ping(self, h, now):
+        for s, m in list(h["m"].items()):
+            if m["v3"] and not m["v3"]["delay"] and now - m["pinged"] >= PING_EVERY:
+                m["pinged"], m["pn"] = now, (m["pn"] + 1) & 255
+                m["pings"] = {k: v for k, v in m["pings"].items() if now - v < 10}
+                m["pings"][m["pn"]] = now
+                if not self.send(s, frame("P", [m["pn"]])):
+                    self.drop(s)
 
     def hall_info(self, key, h, now):
         """'L' [humans][bots][games playing][consoles playing][seconds to start, 255: none] to its hall, when it changes."""
@@ -362,16 +479,17 @@ class Relay:
         for key, h in list(self.halls.items()):
             if not h["m"]:
                 del self.halls[key]
-            elif self.countdown(h, now) == 0:
+            elif self.countdown(h, now) == 0 and self.timed(h, now):
                 self.start(key, h)
         for key, h in list(self.halls.items()):
+            self.ping(h, now)
             self.hall_info(key, h, now)
 
     def serve(self, srv):
         while True:
             self.tick(time.monotonic())
             socks = [srv] + list(self.pending) + list(self.new) + list(self.where) + list(self.games)
-            readable, writable, _ = select.select(socks, [s for s, q in self.out.items() if q], [], 0.5)
+            readable, writable, _ = select.select(socks, [s for s, q in self.out.items() if q], [], 0.05)
             for s in writable:
                 if s in self.out and not self.flush(s):
                     self.drop(s)
@@ -397,7 +515,11 @@ class Relay:
                 elif s in self.games:
                     self.inbuf[s] += d
                     self.forward(s)
-                # a console in a hall: what it sends is ignored
+                elif s in self.where:
+                    m = self.halls[self.where[s]]["m"][s]
+                    if m["v3"]:                 # its answers to 'P'; before protocol 3, what it sends is ignored
+                        self.inbuf[s] += d
+                        self.hall_frames(s, m, time.monotonic())
 
 
 def where(host, port):
@@ -430,7 +552,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Saturn online relay: a game-agnostic TCP relay for NetLink games.")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: every IPv4 interface; ::, IPv6 too)")
     ap.add_argument("--port", type=int, default=4822)
-    ap.add_argument("--players", type=int, default=2, help="seats of a protocol 1 game, 2..16 (protocol 2 games declare theirs)")
+    ap.add_argument("--players", type=int, default=2, help="seats of a protocol 1 game, 2..16 (later protocols declare theirs)")
     ap.add_argument("--start", type=float, default=10.0,
                     help="seconds without a new human after which a hall with enough players starts (0: only when full)")
     ap.add_argument("--bots-per-game", type=int, default=1, help="bots in one game at most (0: no limit)")

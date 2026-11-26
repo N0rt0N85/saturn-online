@@ -86,15 +86,15 @@ The track, the seed, the options: one console decides, the others follow.
 
 - **`np_share(data, n)`**, right after `np_connect`, on every console: player 0 sends `n` bytes (254 at most), every other
   console waits for them and finds them in `data`. The example shares where the squares start.
-- **Each player's own choice** (a character, a car) can travel in its first record. Steps 0 to `np_delay` all play the
-  record of the first `np_step` call (nobody read an input `np_delay` steps before step 0), so read the choices at
-  step 0 and ignore the pads until step `np_delay` has been played.
+- **Each player's own choice** (a character, a car) can travel in its first record. Steps 0 to `np_game_delay` all play
+  the record of the first `np_step` call (nobody read an input that many steps before step 0), so read the choices at
+  step 0 and ignore the pads until step `np_game_delay` has been played.
 - **Choices that must match** (a version, a rule set) belong in the game id: consoles with different ids never meet.
 
 ## When a console leaves
 
-The relay forwards everything a console sent, then tells the others it left. So every console knows the last step that
-console sent, and they all react at the same step:
+The relay tells the others that a console left, and the last step it sent. So every console knows it, and they all react
+at the same step:
 
 - by default the game ends there: `np_step` returns 0 with `np_end = NP_END_LEFT`;
 - with `np_play_on = 1` (set before `np_connect`) the game goes on: `np_present(p)` turns 0 for that player from the
@@ -106,21 +106,49 @@ it: show "waiting for player 2" there, and return nonzero to give up (`np_end = 
 
 ## The line: delay and speed
 
-An input is played `np_delay` steps after it is read, so it has that long to reach the other consoles. If the line is
-slower, every console waits for it: a step cannot last less than (one-way latency) / `np_delay`. At 60 steps a second,
-with 100 ms between two consoles, a delay of 2 gives about 20 steps a second, a delay of 6 the full 60. Set `np_delay`
-before `np_connect` (1 to `NP_DELAY_MAX`, 2 by default): for instance an option "LAN: 2, Internet: 6". Only consoles
-with the same delay meet. `np_waited` counts the fields `np_step` spent waiting: if it grows, the delay is too short.
+An input is played some steps after it is read, the game's delay, so it has that long to reach the other consoles. Too
+short for the line, every console waits for it at every step: a step cannot last less than (one-way latency) / delay.
+Too long, the game answers the pad later than it could.
+
+**By default the relay chooses it** (`np_delay = 0`). In the hall it times each console's round trip, and when the game
+starts it takes the smallest delay that lets the two slowest consoles keep up, with a margin ([PROTOCOL.md](../PROTOCOL.md)),
+up to `NP_DELAY_MAX`. `np_game_delay` gives it once `np_connect` returned 1. On the link cable, player 0 times the cable
+and chooses the same way. For this the relay needs the length of your step: set `np_step_ms` before `np_connect`, 17
+(the default) at 60 steps a second, 33 at 30.
+
+| Round trip of the two slowest consoles | Delay at 60 steps a second | At 30 |
+|---|---|---|
+| 10 ms (Mednafen, a LAN) | 1 | 1 |
+| 70 ms | 6 | 3 |
+| 150 ms | 12 | 6 |
+| 250 ms | 15 (`NP_DELAY_MAX`): the game slows down a little | 10 |
+
+`np_delay = 1..NP_DELAY_MAX` sets a fixed delay instead: only consoles asking for the same one meet. `np_waited` counts
+the fields `np_step` spent waiting: if it grows during a game, the line got slower than it was in the hall.
 
 The NetLink's serial port carries 2880 bytes a second each way at 28800 baud, 1440 at 14400 (a Japanese NetLink). Each
-step, with `R = NP_REC_BYTES` and `C` consoles, a console sends `5 + R` bytes and receives `(C - 1) x (6 + R)`, plus
-the checksums (about 5 % more). With the default 4-byte record at 60 steps a second:
+step, with `R = NP_REC_BYTES` and `C` consoles, a console sends `5 + R` bytes and receives `4 + (C - 1) x (1 + R)`, the
+others' records of the step grouped by the relay, plus the checksums (about 5 % more). With the default 4-byte record at
+60 steps a second:
 
 | Consoles | Received per second | 28800 baud | 14400 baud |
 |---|---|---|---|
-| 2 | 600 bytes | 21 % | 42 % |
-| 3 | 1200 bytes | 42 % | 83 % |
-| 4 | 1800 bytes | 63 % | too much |
+| 2 | 540 bytes | 19 % | 38 % |
+| 3 | 840 bytes | 29 % | 58 % |
+| 4 | 1140 bytes | 40 % | 79 % |
+
+## Drawing ahead of the delay
+
+The delay is in the state, it need not be on the screen. After `np_step`, the records this console sent for the next
+`np_game_delay` steps are on their way, and every console will play exactly them: `np_ahead(k)` gives the one for `k`
+steps later (`k` = 1..`np_game_delay`). Draw the local player from them (its camera, its turn, its square in the
+example) and it answers the pad at once, while the state stays the same on every console. Nothing is guessed, so the view
+never jumps back. The others are drawn from the state as usual. Aguzzino turns the view of the local player this way
+(its `NET_LATE_VIEW 2`): measured in Mednafen with a line of 20 ms, the view stood 0.175 degree from where the game
+would put it, against 5.74 degrees behind without it.
+
+Guessing the local player's next steps from the pad as it is now (before it was sent) is not the same: on Aguzzino, 23
+turns out of 55 ended with a jump back. Use only what `np_ahead` gives.
 
 ## The links
 
@@ -197,9 +225,10 @@ the game id with them.
 | Setting | Default | Meaning |
 |---|---|---|
 | `NP_REC_BYTES` | 4 | Same. Bytes of one player's input per step, 1 to 251 |
-| `NP_DELAY` | 2 | The default of `np_delay` |
-| `NP_DELAY_MAX` | 7 | The largest `np_delay`. Up to 15 doubles the records kept |
-| `NP_MAXP` | 4 | Players at most, 2 to 16. Above 10, raise `NL_RX_BYTES` too (the build says so) |
+| `NP_DELAY` | 0 | The default of `np_delay`: 0, the relay chooses |
+| `NP_DELAY_MAX` | 15 | The largest delay. 7 halves the records kept, up to 31 doubles them |
+| `NP_STEP_MS` | 17 | The default of `np_step_ms`, ms per step for the relay's choice |
+| `NP_MAXP` | 4 | Players at most, 2 to 16. Above 6, raise `NL_RX_BYTES` too (the build says so) |
 | `NP_SUMS` | 1 | Same. Checksums per check (bit `k` of `np_desync_which` tells which one differed) |
 | `NP_SUM_EVERY` | 20 | Same. Steps between two checks |
 | `NP_HELLO_WAIT` | 60 | The default of `np_hello_wait`: fields between the answer to the call and the hello. A DreamPi throws away what the console sends in about its first 0.25 s ([PROTOCOL.md](../PROTOCOL.md)); the relay closes a console without hello after 2 s. Every link waits, a game may set `np_hello_wait = 0` for the others |
@@ -210,7 +239,8 @@ the game id with them.
 | `NL_SCI_LEVEL` | 15 | The serial port's interrupt priority |
 | `NL_SCI_HZ` | 26874100 | The CPU's clock, for `nl_baud` only: 28636360 in the 352 and 704 modes |
 
-`NP_VERSION` is this kit's version (10001 for 1.0.1). The relay and its protocol do not change with it.
+`NP_VERSION` is this kit's version (10100 for 1.1.0). It speaks protocol 3: it needs a relay of saturn-online 1.1.0 or
+later, which still serves the discs of protocols 1 and 2.
 
 ## When it does not work
 
@@ -227,6 +257,8 @@ the game id with them.
 | `np_desync >= 0` | A rule of lockstep was broken. Compare the two consoles' state at that step |
 | `nl_lost > 0`, `np_end = NP_END_LOST` | Bytes were lost: the game cannot go on, the consoles would disagree. The serial port overflowed (interrupts masked for long), `NL_RX_BYTES` was too small, or two discs of different builds share a game id |
 | `np_end = NP_END_SILENT` | A console stopped sending for `NP_SILENT_SECONDS`: a crash, or a load longer than that |
+| `NP_FAIL_RELAY` at once, every time | The relay is older than 1.1.0 and does not know protocol 3: its log says "bad hello" |
+| The game slows down (`np_waited` grows) | With a fixed `np_delay`: too short for the line, leave it 0. With 0: the line got slower than it was in the hall, or the delay hit `NP_DELAY_MAX` |
 
 ## Testing on a PC
 

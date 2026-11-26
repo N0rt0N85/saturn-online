@@ -2,8 +2,9 @@
 
 A small, game-agnostic TCP relay for Sega Saturn games played online through the NetLink modem. A real console reaches it
 through a DreamPi or a PC bridge, Mednafen through the [NetLink modem cartridge](../mednafen/). The relay gathers consoles into
-games and forwards each console's frames to the others of its game. It has no game logic and no clock: the consoles run the
-game in lockstep.
+games and forwards each console's frames to the others of its game. It has no game logic: the consoles run the game in
+lockstep. For protocol 3 games it also times each console's line in the hall, chooses the input delay, and sends each
+console the others' inputs of a step in one frame.
 
 One file, `relay.py`, Python 3.8+ standard library only. MIT licence. Wire protocol: [PROTOCOL.md](../PROTOCOL.md).
 
@@ -19,7 +20,7 @@ anyone else down. Options:
 |--------|---------|---------|
 | `--host H` | `127.0.0.1` | Address to listen on. `0.0.0.0`: every IPv4 interface. An IPv6 address works too; `::` takes IPv4 and IPv6 where the system allows it. |
 | `--port P` | `4822` | TCP port. The relay exits with an error if the port is busy. |
-| `--players N` | `2` | Seats of a protocol 1 game, 2..16 (protocol 2 games declare theirs). |
+| `--players N` | `2` | Seats of a protocol 1 game, 2..16 (later protocols declare theirs). |
 | `--start S` | `10` | Seconds without a new human after which a hall with enough players (the game's minimum) starts. 0: only when full. With a countdown, only humans fill a hall; bots complete the game when it ends. |
 | `--bots-per-game N` | `1` | Bots in one game at most, 0: no limit. |
 | `--max N` | `200` | Connections at most (0: no limit). |
@@ -70,19 +71,24 @@ the relay's address and the same secret.
 
 ## Integrating your game
 
-Use [saturn/](../saturn/): its `netplay.c` speaks protocol 2 and runs the lockstep, and its README gives the rules a game
+Use [saturn/](../saturn/): its `netplay.c` speaks protocol 3 and runs the lockstep, and its README gives the rules a game
 must follow. To write a console side of your own, [PROTOCOL.md](../PROTOCOL.md) has every message.
 
-Sonic Z-Treme sends these frames, `netplay.c` the same ones with your game id, delay and record (and `'S'` for
-`np_share`), and `test_relay.py` plays them too:
+`netplay.c` sends these frames, with your game id and record (and `'S'` for `np_share`), and `test_relay.py` plays
+them too:
 
-    'B' [2][0][delay 2][min 2][max 2]"SONICZT1"          the hello: a human, input delay 2, exactly two players
+    'B' [3][0][delay 0][min 2][max 2][15][17]"MYGAME01"  the hello: a human, the relay chooses the delay (15 at most),
+                                                         exactly two players, 17 ms per step
+    'P' [n]                                              in the hall, the answer to the relay's 'P' [n]
     'I' [step lo][step hi][fields][record]               the input of a step
     'H' [step lo][step hi][4-byte sums]                  a state check
 
-The other consoles receive them with the sender's number first in the payload, for example `'I' [sender][step lo]...`.
+The others get the inputs of each step in one `'J'` frame, and every other frame with the sender's number first in the
+payload, for example `'H' [sender][step lo]...`. Sonic Z-Treme speaks protocol 2: its `'I'` frames are forwarded one by
+one, `'I' [sender][step lo]...`.
 
 ## Compatibility
 
 Protocol 1 is wire-compatible with Aguzzino's `relais.py` for discs that send `B` (all public Aguzzino discs do). Consoles
-that never send `B` are not served.
+that never send `B` are not served. Protocols 1 and 2 work as before 1.1.0; discs of protocol 3 need this relay, 1.1.0 or
+later.

@@ -1,6 +1,27 @@
 # Changes
 
-The relay and its protocol keep working with the discs of every version: nothing on the wire changed.
+The relay keeps working with the discs of every version: protocols 1 and 2 are served as they always were.
+
+## 1.1.0, 2026-11-26
+
+**Protocol 3**, spoken by `netplay.c` (`NP_VERSION` 10100). It needs this relay; discs of protocols 1 and 2 meet as before.
+
+- **The relay chooses the input delay.** In the hall it times each console's round trip (`P`, every 250 ms), and at the
+  start it takes the smallest delay that lets the two slowest consoles keep up, with a margin, up to the consoles'
+  `NP_DELAY_MAX` (now 15). `np_delay` is 0 by default: before, it was 2 for every line, which a game over the Internet
+  had to change by hand or play in slow motion. A game gives its step length in `np_step_ms`; `np_game_delay` is the
+  delay chosen. On the link cable, player 0 times the cable and chooses. Measured: with 120 ms between two PC consoles
+  the relay chose 11, and the game waited about as little as with 15 (what is left is the PC's own jitter), where a
+  delay of 2 waited eight times as long; two Mednafens whose line held what it brought 50 ms got 6 and played 59.6
+  steps a second; two on the cable got 1 and played 59.8.
+- **The inputs of a step come in one frame** (`J`): the relay sends each console the others' records once all have
+  come, 4 + (C - 1) x (1 + R) bytes instead of (C - 1) x (6 + R). At four players with 4-byte records, 19 bytes a step
+  instead of 30, so four players fit a Japanese NetLink at 14400 baud. A console that leaves: `Q` carries its last step.
+- **`np_ahead(k)`**: the records this console already sent for the coming steps, which every console will play. Drawing
+  the local player from them hides the delay without guessing anything (from Aguzzino's view ahead). The example draws
+  your square this way and shows the delay.
+- `saturn/pc/`: a proxy that holds every byte back (a long line), a pace of one step a field as on a Saturn (`--paced`),
+  and `nl_recv` no longer sleeps: on Windows its 1 ms was 15 and cost steps that had their records.
 
 ## 1.0.1, 2026-11-26
 

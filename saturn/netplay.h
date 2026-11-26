@@ -16,16 +16,19 @@
 extern "C" {
 #endif
 
-#define NP_VERSION     10001            /* this kit, major * 10000 + minor * 100 + patch: 1.0.1 */
+#define NP_VERSION     10100            /* this kit, major * 10000 + minor * 100 + patch: 1.1.0 */
 
 #ifndef NP_REC_BYTES
 #define NP_REC_BYTES   4                /* one player's input for one step, 1..251 bytes */
 #endif
 #ifndef NP_DELAY
-#define NP_DELAY       2                /* np_delay's default */
+#define NP_DELAY       0                /* np_delay's default: 0, the relay chooses */
 #endif
 #ifndef NP_DELAY_MAX
-#define NP_DELAY_MAX   7                /* np_delay at most (memory: NP_MAXP x 16 records; 15: x 32) */
+#define NP_DELAY_MAX   15               /* the delay at most (memory: NP_MAXP x 32 records; 7: x 16, 31: x 64) */
+#endif
+#ifndef NP_STEP_MS
+#define NP_STEP_MS     17               /* np_step_ms's default: 60 steps a second */
 #endif
 #ifndef NP_SUMS
 #define NP_SUMS        1                /* 32-bit checksums of the game state compared every NP_SUM_EVERY steps */
@@ -72,8 +75,12 @@ extern "C" {
 #define NP_END_QUIT    5                /* np_waiting returned nonzero */
 
 /* set these before np_connect */
-extern int np_delay;                    /* steps between reading an input and playing it, 1..NP_DELAY_MAX: 2 on a LAN,
-                                           more on the Internet (README.md). Only consoles with the same delay meet */
+extern int np_delay;                    /* steps between reading an input and playing it. 0 (the default): the relay
+                                           times each console's line in the hall and chooses the smallest delay that
+                                           does not make the consoles wait, up to NP_DELAY_MAX (on the cable, player 0
+                                           times it). 1..NP_DELAY_MAX: that delay, and only consoles asking for the same
+                                           one meet. The game's delay is np_game_delay */
+extern int np_step_ms;                  /* ms of one step, for the relay's choice: 17 at 60 steps a second, 33 at 30 */
 extern int np_play_on;                  /* 0: a console that leaves ends the game. 1: the game goes on without it, see
                                            np_present */
 extern int np_bot;                      /* 1: a filler console (the relay's bots) */
@@ -84,6 +91,7 @@ extern int (*np_waiting)(int fields);   /* if set, called about once a field whi
                                            return nonzero to quit (np_end = NP_END_QUIT) */
 
 extern int np_on;                       /* an online game is running */
+extern int np_game_delay;               /* its delay, once np_connect returned 1 */
 extern int np_players, np_local;        /* players in the game; this console's player, 0..np_players-1 */
 extern int np_step_n;                   /* the next step */
 extern int np_desync;                   /* the first step whose checksums differed, -1: none */
@@ -119,6 +127,10 @@ int  np_step(const void *rec, int fields);
 
 const unsigned char *np_rec(int player);    /* a player's record for the step np_step just returned (zeros when it is
                                                not present) */
+const unsigned char *np_ahead(int k);   /* this console's own record for k steps after the one np_step just returned,
+                                           k = 1..np_game_delay: already sent, so every console will play it. Draw the
+                                           local player's view from them and it turns at once, with nothing guessed:
+                                           the delay stays in the game's state, not on the screen (README.md) */
 int  np_present(int player);            /* 1: the player's record of this step is real. 0 (np_play_on): it left before
                                            this step, on every console at the same step: play it as you like (a bot) */
 
