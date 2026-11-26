@@ -12,7 +12,8 @@
  *    started alike do).
  * The field clock is a thread, 60 fields a second: do not call nl_vblank yourself. nl_recv waits 1 ms at most when
  * nothing came, so that a busy loop around it does not burn a core. NL_PC_LOSE=n drops the n-th byte received (and
- * counts it in nl_lost): what a lost byte does to a game.
+ * counts it in nl_lost): what a lost byte does to a game. NL_PC_DREAMPI=1 (relay only) throws away what the console sends
+ * right after the call, as a DreamPi does (PROTOCOL.md): 0.2 s, then for as long as bytes keep coming 50 ms apart.
  *
  * MIT licence, as the rest of saturn/.
  */
@@ -63,6 +64,8 @@ static int nlMode;
 static nlSock nlS = NL_NOSOCK, nlL = NL_NOSOCK;   /* the line; a listening socket */
 static int nlUp;                        /* connected, and the other end has not closed */
 static long nlLoseAt = -1, nlCount;
+static int nlDreamPi;                   /* NL_PC_DREAMPI */
+static unsigned long nlFlush0, nlFlushEnd;  /* NL_PC_DREAMPI: its first look at the input; when it stops emptying it */
 static nl_pipe nlPipe;
 static unsigned char nlIn[4096];        /* the pipe's bytes, received and not yet taken */
 static int nlInN, nlInR;
@@ -331,6 +334,7 @@ int nl_open(void)
         started = 1;
     }
     nlLoseAt = lose && *lose ? atol(lose) : -1;
+    nlDreamPi = getenv("NL_PC_DREAMPI") && atoi(getenv("NL_PC_DREAMPI"));
     nlMode = !link || !*link || !strcmp(link, "relay") ? NL_RELAY : !strcmp(link, "bridge") ? NL_BRIDGE : NL_CABLE;
     nl_error = 0;
     nl_baud = nlMode == NL_BRIDGE ? 0 : 28800;
@@ -390,6 +394,7 @@ int nl_dial(const char *number)
     nlNonBlock(nlS, 1);
     nlUp = 1;
     nl_error = 0;
+    nlFlush0 = nlFlushEnd = nl_fields + 12;     /* NL_PC_DREAMPI: time.sleep(0.2) after CONNECT */
     return 1;
 }
 
@@ -413,6 +418,13 @@ int nl_send(const void *data, int n)
         return 0;
     if (nlMode != NL_RELAY)
         return nlp_send(&nlPipe, data, n);
+    if (nlDreamPi && (long)(nl_fields - nlFlushEnd) < 0)
+    {
+        unsigned long seen = (long)(nl_fields - nlFlush0) > 0 ? nl_fields : nlFlush0;
+        if ((long)(seen + 3 - nlFlushEnd) > 0)
+            nlFlushEnd = seen + 3;      /* it reads them, sleeps 50 ms and looks again */
+        return n;                       /* the console cannot tell: its bytes went out on the line */
+    }
     nlPipePut((const unsigned char *)data, n);
     return n;
 }

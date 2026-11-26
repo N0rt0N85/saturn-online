@@ -5,7 +5,8 @@
     python3 run_tests.py            (Windows: py run_tests.py)
 
 Builds squares_pc with $CC (default: gcc, else cc), starts relay.py on 127.0.0.1 and a free port for each test, and
-plays games of two to four consoles: lockstep, delays, sharing, leaving, a lost byte, a desync, a console that stalls.
+plays games of two to four consoles: lockstep, delays, sharing, leaving, a lost byte, a desync, a console that stalls,
+a DreamPi that throws the first bytes away.
 """
 import json
 import os
@@ -165,6 +166,13 @@ class Case(unittest.TestCase):
                            timeout=20)
         r = json.loads(p.stdout.decode().strip())
         self.assertEqual((r["connect"], r["fail"]), (0, 5))                 # NP_FAIL_ANSWER
+
+    def test_dreampi_throws_the_first_bytes_away(self):
+        """A DreamPi empties its serial input for 0.2 s after CONNECT: np_hello_wait (1 s) lets the hello through."""
+        dp = {"NL_PC_DREAMPI": "1"}
+        self.same_game(self.play([[], []], env={0: dp, 1: dp}), 2)
+        rs = self.play([["--hello-wait", "0"]], env={0: dp}, timeout=20)  # the hello at once is lost: closed in 2 s
+        self.assertEqual((rs[0]["connect"], rs[0]["fail"]), (0, 7))         # NP_FAIL_RELAY
 
     def test_relay_closes_before_a_game(self):
         rs = self.play([[]], relay_args=["--secret", "s"], timeout=20)      # no AUTH sent: the relay closes the line

@@ -3,11 +3,11 @@
  * square with a scripted pad; at the end it prints one line of JSON: what it played, how it ended, its final checksum.
  *
  *   squares_pc [--steps N] [--min N] [--max N] [--delay D] [--play-on] [--quit P S] [--stall P S] [--give-up F]
- *              [--share V] [--cheat] [--id ID] [--wait MS]
+ *              [--share V] [--cheat] [--id ID] [--wait MS] [--hello-wait F]
  *
  * --quit P S: player P hangs up at step S. --stall P S: player P stops for 3 s at step S. --give-up F: np_waiting quits
  * after F fields of waiting. --share V: player 0 shares V with np_share. --cheat: this console moves faster (a desync).
- * --wait MS: starts that much later.
+ * --wait MS: starts that much later. --hello-wait F: np_hello_wait.
  * With --play-on, a player that left is played by a bot, the same on every console.
  */
 #include "../netlink.h"
@@ -72,6 +72,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--cheat")) cheat = 1;
         else if (!strcmp(argv[i], "--id") && i + 1 < argc) id = argv[++i];
         else if (!strcmp(argv[i], "--wait") && i + 1 < argc) sleep_ms(atoi(argv[++i]));
+        else if (!strcmp(argv[i], "--hello-wait") && i + 1 < argc) np_hello_wait = atoi(argv[++i]);
         else { fprintf(stderr, "squares_pc: bad option %s\n", argv[i]); return 2; }
     }
     np_waiting = waiting;

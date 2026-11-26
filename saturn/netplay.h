@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define NP_VERSION     10000            /* this kit, major * 10000 + minor * 100 + patch: 1.0.0 */
+#define NP_VERSION     10001            /* this kit, major * 10000 + minor * 100 + patch: 1.0.1 */
 
 #ifndef NP_REC_BYTES
 #define NP_REC_BYTES   4                /* one player's input for one step, 1..251 bytes */
@@ -33,6 +33,9 @@ extern "C" {
 #ifndef NP_SUM_EVERY
 #define NP_SUM_EVERY   20
 #endif
+#ifndef NP_HELLO_WAIT
+#define NP_HELLO_WAIT  60               /* np_hello_wait's default, in fields: 1 s */
+#endif
 #ifndef NP_HALL_SECONDS
 #define NP_HALL_SECONDS 180             /* time in the hall before np_connect gives up */
 #endif
@@ -45,7 +48,7 @@ extern "C" {
 
 /* np_connect calls idle(state) about once a field while it waits */
 #define NP_ST_MODEM    0                /* starting the modem, a second or more */
-#define NP_ST_DIAL     1                /* calling, up to 40 s */
+#define NP_ST_DIAL     1                /* calling, up to 40 s, then np_hello_wait */
 #define NP_ST_HALL     2                /* waiting for players, see np_hall */
 
 /* np_fail: why np_connect returned 0 */
@@ -74,6 +77,8 @@ extern int np_delay;                    /* steps between reading an input and pl
 extern int np_play_on;                  /* 0: a console that leaves ends the game. 1: the game goes on without it, see
                                            np_present */
 extern int np_bot;                      /* 1: a filler console (the relay's bots) */
+extern int np_hello_wait;               /* fields between the answer to the call and the hello: a DreamPi throws away
+                                           what the console sends in about its first 0.25 s (PROTOCOL.md). 0: at once */
 extern int (*np_waiting)(int fields);   /* if set, called about once a field while np_step or np_share waits for
                                            another console, with the fields waited so far: draw a waiting sign there,
                                            return nonzero to quit (np_end = NP_END_QUIT) */
@@ -90,7 +95,8 @@ extern unsigned long np_waited;         /* fields np_step spent waiting for the 
 extern unsigned char np_hall[5];        /* in the hall: humans waiting, bots waiting, games running, consoles playing in
                                            them, seconds before the start (255: none planned) */
 
-/* Starts the modem, dials `number`, says hello to the relay and waits in the hall until a game of `game_id` starts.
+/* Starts the modem, dials `number`, says hello to the relay (np_hello_wait after the answer) and waits in the hall until a
+   game of `game_id` starts.
    The relay only puts consoles with the same game id, delay and seats together: change the id whenever the game's
    logic or its record changes. `number` selects the relay on a DreamPi (see README.md); any number reaches the relay in
    Mednafen. idle(state) is called about once a field: draw your waiting screen there (it may wait for the next frame),

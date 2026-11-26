@@ -30,6 +30,11 @@ the relay has no secret, do not send AUTH.
 The console must send `B` within 2 s of connecting (within 2 s of the AUTH answer with a secret), or it is closed. Other
 frames before the `B` are ignored. The relay sends nothing before the `B`: the first `W` is its answer.
 
+Through a DreamPi, send nothing during the first second after `CONNECT`. Its tunnel (eaudunord/Netlink, `netlink.py`,
+`netlink_standard_server`) sleeps 0.2 s after answering, then reads its serial input and throws it away every 50 ms until
+it finds it empty, and only then connects to the relay: what the console sent until then is lost. What it sends after
+waits in the DreamPi, and reaches the relay right behind the AUTH. `netplay.c` waits `np_hello_wait` (1 s) for this.
+
 Protocol 1, `B` of 3 to 11 bytes:
 
     [1][bot 0/1][NET_DELAY][NET_ID: 0..8 ASCII bytes]

@@ -41,7 +41,7 @@ typedef char npCheckPlayers[(NP_MAXP >= 2 && NP_MAXP <= 16) ? 1 : -1];
 typedef char npCheckRx[(NP_RX_NEED <= NL_RX_BYTES) ? 1 : -1];
 
 int np_on, np_players, np_local, np_step_n, np_desync = -1, np_desync_which, np_sums_checked, np_end, np_fail, np_bot;
-int np_delay = NP_DELAY, np_play_on;
+int np_delay = NP_DELAY, np_play_on, np_hello_wait = NP_HELLO_WAIT;
 int (*np_waiting)(int fields);
 unsigned long np_waited;
 unsigned char np_hall[5];
@@ -288,6 +288,17 @@ int np_connect(const char *number, const char *game_id, int min_players, int max
         return 0;
     }
     npLost0 = nl_lost;
+    t0 = nl_fields;                     /* a DreamPi empties its serial input after CONNECT: a hello sent then is lost */
+    while ((long)(nl_fields - t0) < np_hello_wait)
+    {
+        if (npIdle(idle, NP_ST_DIAL, &last))
+        {
+            nl_close();
+            return -1;
+        }
+        if (!nl_connected())
+            return npNoGame(NP_FAIL_RELAY);
+    }
     while (n < 16 && game_id[n])
     {
         b[5 + n] = (unsigned char)game_id[n];

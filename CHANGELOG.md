@@ -2,6 +2,18 @@
 
 The relay and its protocol keep working with the discs of every version: nothing on the wire changed.
 
+## 1.0.1, 2026-11-26
+
+**Console side** (`NP_VERSION` 10001)
+
+- Through a DreamPi, no console would have reached a game: `np_connect` sent its hello right after `CONNECT`, when the
+  DreamPi still throws away what it receives (it sleeps 0.2 s, then empties its serial input before it calls the relay),
+  and the relay closed the line 2 s later (`NP_FAIL_RELAY`). `np_connect` now waits `np_hello_wait` fields
+  (`NP_HELLO_WAIT`, 60: 1 s) first. Found by reading the DreamPi's code: no DreamPi has tried it yet. Mednafen and the PC
+  bridge never threw anything away, which is why every test passed.
+- `saturn/pc/`: `NL_PC_DREAMPI=1` throws the first bytes away the way a DreamPi does; a test plays a game through it, and
+  checks that a hello sent at once is lost.
+
 ## 1.0.0, 2026-11-25
 
 From the review of a game that integrated the kit, checked one point at a time in the code and by tests.

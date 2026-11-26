@@ -202,7 +202,7 @@ the game id with them.
 | `NP_MAXP` | 4 | Players at most, 2 to 16. Above 10, raise `NL_RX_BYTES` too (the build says so) |
 | `NP_SUMS` | 1 | Same. Checksums per check (bit `k` of `np_desync_which` tells which one differed) |
 | `NP_SUM_EVERY` | 20 | Same. Steps between two checks |
-| `NP_HALL_SECONDS` | 180 | Time in the hall before `np_connect` gives up |
+| `NP_HELLO_WAIT` | 60 | The default of `np_hello_wait`: fields between the answer to the call and the hello. A DreamPi throws away what the console sends in about its first 0.25 s ([PROTOCOL.md](../PROTOCOL.md)); the relay closes a console without hello after 2 s. Every link waits, a game may set `np_hello_wait = 0` for the others |
 | `NP_SILENT_SECONDS` | 30 | Time without news from a console before `np_step` ends the game |
 | `NL_RX_BYTES` | 2048 | Bytes received and not yet read, a power of two. It must hold what the others send while your game does not call `np_step` (a level load): the build checks it |
 | `NL_TX_BYTES` | 1024 | Bytes queued for the line, a power of two |
@@ -210,7 +210,7 @@ the game id with them.
 | `NL_SCI_LEVEL` | 15 | The serial port's interrupt priority |
 | `NL_SCI_HZ` | 26874100 | The CPU's clock, for `nl_baud` only: 28636360 in the 352 and 704 modes |
 
-`NP_VERSION` is this kit's version (10000 for 1.0.0). The relay and its protocol do not change with it.
+`NP_VERSION` is this kit's version (10001 for 1.0.1). The relay and its protocol do not change with it.
 
 ## When it does not work
 
@@ -238,8 +238,9 @@ Compiled with `netplay.c` and your game's logic, it plays against the relay like
 
 It builds `squares_pc` (the example's game without a screen) with `gcc` or `$CC` and plays games of two to four
 consoles against the relay: lockstep, delays, `np_share`, a console that leaves, a lost byte, a desync, a console that
-stalls. `NL_PC_LINK` lets a PC console stand for the other links too: `bridge` (behind the [bridge](../bridge/), as the
-USB cartridge or the serial port) and `cable` (two PC consoles, no relay), both running `nlpipe.c` as a Saturn does.
+stalls, a DreamPi that throws the first bytes away (`NL_PC_DREAMPI=1`). `NL_PC_LINK` lets a PC console stand for the
+other links too: `bridge` (behind the [bridge](../bridge/), as the USB cartridge or the serial port) and `cable` (two PC
+consoles, no relay), both running `nlpipe.c` as a Saturn does.
 
 ## The example
 
